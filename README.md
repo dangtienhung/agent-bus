@@ -1,5 +1,8 @@
 # agent-bus
 
+[![CI](https://github.com/dangtienhung/agent-bus/actions/workflows/ci.yml/badge.svg)](https://github.com/dangtienhung/agent-bus/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Claude Code as the lead, Codex CLI as the workers.** You type a request; Claude plans it, spawns Codex workers (each in its own tmux pane and git worktree), hands out tasks, waits for them, **reviews every diff**, asks for fixes or approves and merges. You watch every agent's terminal live.
 
 ```
@@ -39,7 +42,7 @@ Agents share structured data (tasks, feedback, messages) through one MCP server 
 From source:
 
 ```bash
-git clone <this-repo-url> agent-bus
+git clone https://github.com/dangtienhung/agent-bus.git
 cd agent-bus
 npm install
 npm run build
