@@ -1,0 +1,239 @@
+import Database from "better-sqlite3";
+import fs from "node:fs";
+import path from "node:path";
+
+export type AgentStatus = "busy" | "idle" | "stopped";
+export type TaskStatus =
+  | "assigned"
+  | "in_progress"
+  | "done"
+  | "blocked"
+  | "changes_requested"
+  | "approved"
+  | "merged"
+  | "cancelled";
+
+export interface Agent {
+  name: string;
+  role: "lead" | "worker";
+  pane_id: string | null;
+  worktree: string | null;
+  branch: string | null;
+  status: AgentStatus;
+  current_task: number | null;
+  last_output: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Task {
+  id: number;
+  title: string;
+  brief: string;
+  worker: string;
+  status: TaskStatus;
+  base_commit: string;
+  summary: string | null;
+  feedback: string | null;
+  review_round: number;
+  stall_nudges: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Message {
+  id: number;
+  from_agent: string;
+  to_agent: string;
+  kind: string;
+  task_id: number | null;
+  body: string;
+  created_at: string;
+  delivered_at: string | null;
+  read_at: string | null;
+}
+
+/** Tasks that are not finished yet (still need a worker or the lead). */
+export const OPEN_TASK_STATUSES: TaskStatus[] = ["assigned", "in_progress", "done", "blocked", "changes_requested"];
+/** Tasks a worker is expected to be working on right now. */
+export const WORKING_TASK_STATUSES: TaskStatus[] = ["assigned", "in_progress", "changes_requested"];
+
+/** State directory: <repo>/.agent-bus */
+export function busDir(): string {
+  const dir = process.env.AGENT_BUS_DIR;
+  if (!dir) throw new Error("AGENT_BUS_DIR is not set. Start agents through `agent-bus up`.");
+  return dir;
+}
+
+// No migrations: new columns need an explicit ALTER TABLE for existing bus.db files.
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS agents (
+  name TEXT PRIMARY KEY,
+  role TEXT NOT NULL,
+  pane_id TEXT,
+  worktree TEXT,
+  branch TEXT,
+  status TEXT NOT NULL DEFAULT 'busy',
+  current_task INTEGER,
+  last_output TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  brief TEXT NOT NULL,
+  worker TEXT NOT NULL,
+  status TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  summary TEXT,
+  feedback TEXT,
+  review_round INTEGER NOT NULL DEFAULT 0,
+  stall_nudges INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  from_agent TEXT NOT NULL,
+  to_agent TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  task_id INTEGER,
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  delivered_at TEXT,
+  read_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_msg_to ON messages(to_agent, delivered_at, read_at);
+`;
+
+let cached: Database.Database | null = null;
+
+export function openDb(dir = busDir()): Database.Database {
+  if (cached) return cached;
+  fs.mkdirSync(dir, { recursive: true });
+  const db = new Database(path.join(dir, "bus.db"));
+  // Every agent runs its own MCP process against this file: WAL + busy timeout for concurrent writers.
+  db.pragma("journal_mode = WAL");
+  db.pragma("busy_timeout = 10000");
+  db.exec(SCHEMA);
+  cached = db;
+  return db;
+}
+
+// ── meta ──────────────────────────────────────────────────────────────
+
+export function getMeta(db: Database.Database, key: string): string | undefined {
+  const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(key) as { value: string } | undefined;
+  return row?.value;
+}
+
+export function requireMeta(db: Database.Database, key: string): string {
+  const v = getMeta(db, key);
+  if (v === undefined) throw new Error(`Missing meta '${key}'. Run \`agent-bus up\` again.`);
+  return v;
+}
+
+export function setMeta(db: Database.Database, key: string, value: string): void {
+  db.prepare("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, value);
+}
+
+// ── agents ────────────────────────────────────────────────────────────
+
+export function getAgent(db: Database.Database, name: string): Agent | undefined {
+  return db.prepare("SELECT * FROM agents WHERE name = ?").get(name) as Agent | undefined;
+}
+
+export function listAgents(db: Database.Database): Agent[] {
+  return db.prepare("SELECT * FROM agents ORDER BY role, created_at").all() as Agent[];
+}
+
+export function setAgentStatus(db: Database.Database, name: string, status: AgentStatus): void {
+  db.prepare("UPDATE agents SET status = ?, updated_at = datetime('now') WHERE name = ?").run(status, name);
+}
+
+export function setCurrentTask(db: Database.Database, name: string, taskId: number | null): void {
+  db.prepare("UPDATE agents SET current_task = ?, updated_at = datetime('now') WHERE name = ?").run(taskId, name);
+}
+
+// ── tasks ─────────────────────────────────────────────────────────────
+
+export function getTask(db: Database.Database, id: number): Task | undefined {
+  return db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as Task | undefined;
+}
+
+export function listTasks(db: Database.Database, opts: { statuses?: TaskStatus[]; newestFirst?: boolean; limit?: number } = {}): Task[] {
+  const where = opts.statuses?.length ? `WHERE status IN (${opts.statuses.map(() => "?").join(",")})` : "";
+  const order = opts.newestFirst ? "DESC" : "ASC";
+  const limit = opts.limit ? `LIMIT ${Math.floor(opts.limit)}` : "";
+  return db.prepare(`SELECT * FROM tasks ${where} ORDER BY id ${order} ${limit}`).all(...(opts.statuses ?? [])) as Task[];
+}
+
+export function createTask(db: Database.Database, t: { title: string; brief: string; worker: string; base: string }): number {
+  const r = db
+    .prepare("INSERT INTO tasks(title, brief, worker, status, base_commit) VALUES(?, ?, ?, 'assigned', ?)")
+    .run(t.title, t.brief, t.worker, t.base);
+  return Number(r.lastInsertRowid);
+}
+
+export function updateTask(db: Database.Database, id: number, fields: Partial<Task>): void {
+  const keys = Object.keys(fields);
+  if (keys.length === 0) return;
+  const sets = keys.map((k) => `${k} = @${k}`).join(", ");
+  db.prepare(`UPDATE tasks SET ${sets}, updated_at = datetime('now') WHERE id = @id`).run({ ...fields, id });
+}
+
+// ── messages ──────────────────────────────────────────────────────────
+
+export function postMessage(
+  db: Database.Database,
+  msg: { from: string; to: string; kind: string; taskId?: number | null; body: string },
+): number {
+  const r = db
+    .prepare("INSERT INTO messages(from_agent, to_agent, kind, task_id, body) VALUES(?, ?, ?, ?, ?)")
+    .run(msg.from, msg.to, msg.kind, msg.taskId ?? null, msg.body);
+  return Number(r.lastInsertRowid);
+}
+
+export function undelivered(db: Database.Database, to: string): Message[] {
+  return db
+    .prepare("SELECT * FROM messages WHERE to_agent = ? AND delivered_at IS NULL ORDER BY id")
+    .all(to) as Message[];
+}
+
+export function markDelivered(db: Database.Database, ids: number[]): void {
+  const stmt = db.prepare("UPDATE messages SET delivered_at = datetime('now') WHERE id = ? AND delivered_at IS NULL");
+  const tx = db.transaction((list: number[]) => list.forEach((id) => stmt.run(id)));
+  tx(ids);
+}
+
+/** Mark the task-related notifications (assignment, feedback, reminders) for `to` as read. */
+export function markTaskNoticesRead(db: Database.Database, to: string, taskId: number): void {
+  db.prepare(
+    `UPDATE messages SET read_at = datetime('now'), delivered_at = COALESCE(delivered_at, datetime('now'))
+     WHERE to_agent = ? AND task_id = ? AND kind IN ('task_assigned','changes_requested','reminder') AND read_at IS NULL`,
+  ).run(to, taskId);
+}
+
+export function countUnread(db: Database.Database, to: string, opts: { excludeKinds?: string[] } = {}): number {
+  const ex = opts.excludeKinds ?? [];
+  const filter = ex.length ? ` AND kind NOT IN (${ex.map(() => "?").join(",")})` : "";
+  const row = db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE to_agent = ? AND read_at IS NULL${filter}`).get(to, ...ex) as {
+    n: number;
+  };
+  return row.n;
+}
+
+/** Read every unread message for `to` and mark it read (which also counts as delivered). */
+export function readInbox(db: Database.Database, to: string): Message[] {
+  const rows = db
+    .prepare("SELECT * FROM messages WHERE to_agent = ? AND read_at IS NULL ORDER BY id")
+    .all(to) as Message[];
+  const stmt = db.prepare(
+    "UPDATE messages SET read_at = datetime('now'), delivered_at = COALESCE(delivered_at, datetime('now')) WHERE id = ?",
+  );
+  const tx = db.transaction((list: Message[]) => list.forEach((m) => stmt.run(m.id)));
+  tx(rows);
+  return rows;
+}

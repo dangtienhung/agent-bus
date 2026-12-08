@@ -1,0 +1,111 @@
+# agent-bus
+
+**Claude Code as the lead, Codex CLI as the workers.** You type a request; Claude plans it, spawns Codex workers (each in its own tmux pane and git worktree), hands out tasks, waits for them, **reviews every diff**, asks for fixes or approves and merges. You watch every agent's terminal live.
+
+```
+┌──────────────── tmux: agents-<repo> ────────────────┐
+│ lead (claude)              │ codex-1  (agent/codex-1)│
+│ you type requests here     ├─────────────────────────┤
+│                            │ codex-2  (agent/codex-2)│
+└──────────────┬─────────────┴────────────┬────────────┘
+               │  MCP stdio               │  MCP stdio
+               └────────► agent-bus ◄─────┘
+                    (.agent-bus/bus.db, SQLite)
+```
+
+> **Status: early MVP.** The full flow is covered by an end-to-end test with real tmux, git and MCP, but with fake agents. See [Limitations](#limitations).
+
+## How it works
+
+1. You type a request into the **lead** pane.
+2. Claude reads the code, splits the work into independent tasks and calls `delegate_task`. When no worker is free, agent-bus opens a new pane running `codex` in the worktree `.agent-bus/worktrees/codex-N` (branch `agent/codex-N`).
+3. Codex calls `get_task`, does the work, then `report_done` (or `report_blocked` to ask the lead a question).
+4. The bus notifies Claude. Claude calls `get_task_diff`, reads files and runs tests in the worktree, then either:
+   - `request_changes`: the feedback is typed into the Codex pane; Codex fixes it and reports again (3 rounds max by default), or
+   - `approve_task`: the changes are committed on the worker branch and merged with `git merge --no-ff` into the branch you are on.
+5. Claude sums up for you.
+
+Agents share structured data (tasks, feedback, messages) through one MCP server backed by SQLite, and are woken up by a one-line `[agent-bus] ...` notice typed into their pane when they are idle. See [docs/architecture.md](docs/architecture.md) for the details.
+
+## Requirements
+
+- macOS or Linux (Windows: use **WSL**)
+- Node.js ≥ 22, `git`, `tmux` (`brew install tmux` / `apt install tmux`)
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) CLI (`claude`), signed in
+- [Codex CLI](https://github.com/openai/codex) (`npm i -g @openai/codex`), signed in with `codex login`. Tested with Codex 0.174.
+
+## Install
+
+From source:
+
+```bash
+git clone <this-repo-url> agent-bus
+cd agent-bus
+npm install
+npm run build
+npm link          # puts the `agent-bus` command on your PATH
+```
+
+## Usage
+
+```bash
+cd ~/code/your-project       # a git repo with at least one commit, on a branch
+agent-bus up                 # opens tmux with the Claude lead on the left
+```
+
+Type a request into the lead pane, for example:
+
+> Add CRUD API routes for the orders table (Next.js route handlers + Prisma), with validation and tests. Split it between 2 workers.
+
+Other commands:
+
+```bash
+agent-bus status                     # agents and tasks (run from another terminal)
+agent-bus down                       # close the tmux session, keep worktrees
+agent-bus down --remove-worktrees    # close and clean up worktrees and merged branches
+agent-bus up --max-workers 2 --max-rounds 2
+```
+
+Inside tmux the mouse is on (click to switch panes). `Ctrl-b z` zooms a pane in and out, `Ctrl-b d` detaches (agents keep running; run `agent-bus up` again to reattach).
+
+## Configuration
+
+Environment variables read by `agent-bus up`:
+
+| Variable | Default | Notes |
+|---|---|---|
+| `AGENT_BUS_CODEX_ARGS` | `-s workspace-write -a never` | Add e.g. `-m <model>`, or `-c sandbox_workspace_write.network_access=true` if workers need `npm install` |
+| `AGENT_BUS_CLAUDE_ARGS` | (empty) | e.g. `--model opus` |
+| `AGENT_BUS_CODEX_BIN` / `AGENT_BUS_CLAUDE_BIN` | `codex` / `claude` | |
+| `AGENT_BUS_CODEX_TRUST` | `1` | Mark worker worktrees as trusted so Codex does not prompt at startup |
+| `AGENT_BUS_ENTER_DELAY_MS` | `700` | Pause before Enter when typing into a pane. Raise it if a TUI swallows the Enter |
+
+agent-bus **never edits your config files**. Everything is passed as launch flags:
+
+- Claude: `--mcp-config`, `--settings` (hooks and the `mcp__agent-bus` permission), `--append-system-prompt`.
+- Codex: `-c mcp_servers.agent_bus.*`, `-c notify=...`.
+
+The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in a commit.
+
+## MCP tools
+
+| Lead (Claude) | Worker (Codex) | Both |
+|---|---|---|
+| `delegate_task`, `wait_for_tasks`, `get_task_diff`, `request_changes`, `approve_task`, `peek_worker`, `stop_worker` | `get_task`, `report_done`, `report_blocked` | `send_message`, `read_inbox`, `list_status` |
+
+## Limitations
+
+- **Tested end to end with real tmux, git and MCP**, but with Claude and Codex replaced by fake agents (`npm test`). The `-c` overrides have been parsed successfully by a real Codex. On your first run with real agents, check that the `[agent-bus] ...` line typed into a TUI is submitted; if not, raise `AGENT_BUS_ENTER_DELAY_MS`.
+- If you are typing into a worker pane at the moment the bus types a notice, the two texts get mixed. Type into the lead pane, not into workers.
+- `-c notify=...` overrides the `notify` in your `~/.codex/config.toml`, **only for worker sessions**.
+- Workers have no network by default (`workspace-write` sandbox). Commands that need the network fail and Codex sees the error; they do not hang.
+- On a merge conflict the bus runs `merge --abort` and tells the lead, who resolves it or re-delegates.
+- One task per worker at a time; 3 workers max by default.
+
+## Contributing
+
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the dev setup and test workflow, and [SECURITY.md](SECURITY.md) to report a vulnerability.
+
+## License
+
+[MIT](LICENSE)
