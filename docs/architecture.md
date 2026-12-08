@@ -82,6 +82,7 @@ By default the lead runs with `--dangerously-skip-permissions` and workers with 
 
 ## Git
 
-- Workers never commit. The lead reviews uncommitted changes: `get_task_diff` marks new files with `git add --intent-to-add` so that `git diff <base_commit>` shows them.
+- Workers never commit. The lead reviews uncommitted changes through **snapshots**: `snapshotTree` copies the worker's index to a temporary file, runs `git add -A` and `git write-tree` against it (`GIT_INDEX_FILE`), and returns a tree hash. New files are included, ignored files are not, and the worker's own index and files are never touched.
+- `get_task_diff` diffs two tree-ish objects. To keep the lead's context small, it returns the file list with line counts, and the patch only when it is at most 12,000 characters (`INLINE_DIFF_CHARS`, about 3k tokens). Otherwise the lead asks for specific `files`. `request_changes` stores a snapshot in `tasks.review_tree`; in later rounds the default scope (`auto`) diffs from that snapshot, so the lead only re-reads what the worker changed since its feedback. Snapshots are unreachable objects, kept until `git gc` prunes them (2 weeks by default); if one is gone, the full diff is used.
 - `approve_task` refuses to merge when the main repo is no longer on the branch `up` started on. Otherwise it commits everything in the worktree on the worker branch, then runs `git merge --no-ff` into that branch. On conflict it runs `git merge --abort` and reports the conflicting files.
 - A worker is reused only when its pane is alive, it holds no task, its worktree is clean and its branch is already merged into `HEAD`. Before a new task, its worktree is hard-reset to the main repo's `HEAD`.

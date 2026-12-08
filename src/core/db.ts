@@ -37,6 +37,8 @@ export interface Task {
   feedback: string | null;
   review_round: number;
   stall_nudges: number;
+  /** Snapshot tree of the worktree when the lead last requested changes (see snapshotTree). */
+  review_tree: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -65,7 +67,7 @@ export function busDir(): string {
   return dir;
 }
 
-// No migrations: new columns need an explicit ALTER TABLE for existing bus.db files.
+// CREATE IF NOT EXISTS only covers new databases: columns added later go in COLUMNS_ADDED below too.
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agents (
@@ -91,6 +93,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   feedback TEXT,
   review_round INTEGER NOT NULL DEFAULT 0,
   stall_nudges INTEGER NOT NULL DEFAULT 0,
+  review_tree TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -108,6 +111,23 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_msg_to ON messages(to_agent, delivered_at, read_at);
 `;
 
+/** Columns added after a table was first released: [table, column, SQL type]. Append, never edit. */
+const COLUMNS_ADDED: [string, string, string][] = [["tasks", "review_tree", "TEXT"]];
+
+/** Bring a bus.db created by an older version up to date by adding missing columns. */
+function migrate(db: Database.Database): void {
+  for (const [table, column, type] of COLUMNS_ADDED) {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (cols.some((c) => c.name === column)) continue;
+    try {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    } catch (e) {
+      // Another agent's process opened the same database and added it first.
+      if (!/duplicate column/i.test(String(e))) throw e;
+    }
+  }
+}
+
 let cached: Database.Database | null = null;
 
 export function openDb(dir = busDir()): Database.Database {
@@ -118,6 +138,7 @@ export function openDb(dir = busDir()): Database.Database {
   db.pragma("journal_mode = WAL");
   db.pragma("busy_timeout = 10000");
   db.exec(SCHEMA);
+  migrate(db);
   cached = db;
   return db;
 }

@@ -10,6 +10,8 @@ export interface RunResult {
 export interface RunOptions {
   cwd?: string;
   input?: string;
+  /** Extra environment variables, merged over process.env. */
+  env?: Record<string, string>;
 }
 
 /** Run a command (no shell) and return its result. Never throws. */
@@ -17,6 +19,7 @@ export function run(cmd: string, args: string[], opts: RunOptions = {}): RunResu
   const r = spawnSync(cmd, args, {
     cwd: opts.cwd,
     input: opts.input,
+    env: opts.env ? { ...process.env, ...opts.env } : undefined,
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   });

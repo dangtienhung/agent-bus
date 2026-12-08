@@ -157,7 +157,10 @@ try {
   out = await call(L, "get_task_diff", { task_id: 1 });
   assert.match(out, /app\.test\.js/);
   assert.match(out, /\+export const sub/);
-  console.log("  diff includes app.js + new file app.test.js ✓");
+  assert.match(out, /Comparing: task base/);
+  // The snapshot uses a temporary index: the worker's own index is untouched (new file still untracked).
+  assert.match(sh("git", ["status", "--porcelain"], wt), /^\?\? app\.test\.js$/m);
+  console.log("  diff includes app.js + new file app.test.js, worker index untouched ✓");
 
   step("wait_for_tasks does not report the same done task again (no busy loop)");
   let t0 = Date.now();
@@ -184,6 +187,17 @@ try {
   step("Lead approve_task → commit + merge into main");
   out = await call(L, "wait_for_tasks", { timeout_sec: 5 });
   assert.match(out, /is done/);
+
+  out = await call(L, "get_task_diff", { task_id: 1 });
+  assert.match(out, /Comparing: your last review \(round 1\)/);
+  assert.match(out, /-export const sub = \(a, b\) => a \+ b/);
+  assert.match(out, /\+export const sub = \(a, b\) => a - b/);
+  assert.doesNotMatch(out, /app\.test\.js/, "unchanged since the review, so not shown again");
+  out = await call(L, "get_task_diff", { task_id: 1, scope: "full", files: ["app.test.js"] });
+  assert.match(out, /\+\/\/ test/);
+  assert.doesNotMatch(out, /\+export const sub/, "files limits the patch");
+  console.log("  round 2 diff shows only the fix; files/scope select the rest ✓");
+
   sh("git", ["checkout", "-q", "-b", "elsewhere"]);
   out = await callErr(L, "approve_task", { task_id: 1 });
   assert.match(out, /on elsewhere, not main/);
@@ -233,6 +247,16 @@ try {
   out = await call(L, "peek_worker", { worker: "codex-1", lines: 20 });
   assert.match(out, /CODEX GOT/);
   console.log(cli("status").stdout);
+
+  step("Large diffs come as a file list; patches on request");
+  fs.writeFileSync(path.join(wt, "big.txt"), "BIG-MARKER " + "x".repeat(20000) + "\n");
+  out = await call(L, "get_task_diff", { task_id: 2 });
+  assert.match(out, /big\.txt/);
+  assert.match(out, /so it is not shown/);
+  assert.doesNotMatch(out, /BIG-MARKER/);
+  out = await call(L, "get_task_diff", { task_id: 2, files: ["big.txt"] });
+  assert.match(out, /\+BIG-MARKER/);
+  console.log("  20 KB patch withheld until asked for by file ✓");
 
   step("cancel_task discards the worker's changes, frees it and tells it");
   fs.writeFileSync(path.join(wt, "stray.js"), "x\n");

@@ -27,11 +27,15 @@ import {
   reusable,
   stopWorker,
 } from "../core/workers.js";
-import { commitAll, currentBranch, mergeBranch, worktreeDiff } from "../infra/git.js";
+import { commitAll, currentBranch, mergeBranch, objectExists, snapshotTree, treeDiff } from "../infra/git.js";
 import { sleep } from "../infra/shell.js";
 import { fail, fmtMessages, fmtTask, requireTask, safe, text } from "./result.js";
 
 const POLL_MS = 2500;
+/** Patches up to this size (~3k tokens) come inline; larger ones only as a file list, to save the lead's context. */
+export const INLINE_DIFF_CHARS = 12000;
+
+type DiffScope = "auto" | "full" | "since_review";
 
 export function registerLeadTools(server: McpServer) {
   server.registerTool(
@@ -170,24 +174,53 @@ export function registerLeadTools(server: McpServer) {
   server.registerTool(
     "get_task_diff",
     {
-      description: "Show the worker's changes for a task (diff vs. the task's base commit, including new files) plus its worktree path.",
+      description:
+        "Show a task's changes (new files included). Lists the changed files with line counts; small diffs come inline, " +
+        "larger ones only as the list: then call again with `files` for the patches you need. After request_changes, the " +
+        "default scope shows only what changed since your last review; use scope 'full' for everything since the task began.",
       inputSchema: {
         task_id: z.number().int(),
-        max_chars: z.number().int().min(1000).max(400000).default(60000),
+        files: z.array(z.string()).optional().describe("Only return the patch for these paths (as listed, relative to the repo root)"),
+        scope: z
+          .enum(["auto", "full", "since_review"])
+          .default("auto")
+          .describe("auto = since_review when the task has been reviewed before, else full"),
+        max_chars: z.number().int().min(1000).max(400000).default(60000).describe("Cut the patch after this many characters"),
       },
     },
-    safe(({ task_id, max_chars }: { task_id: number; max_chars: number }) => {
+    safe(({ task_id, files, scope, max_chars }: { task_id: number; files?: string[]; scope: DiffScope; max_chars: number }) => {
       const c = ctx();
       const t = requireTask(task_id);
       const w = getAgent(c.db, t.worker);
       if (!w?.worktree) return fail(`Worker ${t.worker} has no worktree.`);
-      const d = worktreeDiff(w.worktree, t.base_commit, max_chars);
-      return text(
+
+      let from = t.base_commit;
+      let label = `task base ${t.base_commit.slice(0, 10)} → current worktree`;
+      const reviewed = t.review_tree && objectExists(w.worktree, t.review_tree);
+      if (scope === "since_review" && !reviewed) {
+        return fail(`Task #${t.id} has no review snapshot yet. Use scope 'full'.`);
+      }
+      if (scope !== "full" && reviewed) {
+        from = t.review_tree!;
+        label = `your last review (round ${t.review_round}) → current worktree. Use scope 'full' for the whole change`;
+      }
+      const d = treeDiff(w.worktree, from, snapshotTree(w.worktree), max_chars, files);
+
+      const head =
         `Task #${t.id} "${t.title}": worker ${t.worker}, status ${t.status}, round ${t.review_round}\n` +
-          `Worktree (read files / run tests here): ${w.worktree}\nBase: ${t.base_commit}\n\n` +
-          `Worker summary:\n${t.summary ?? "(none)"}\n\nFiles:\n${d.stat || "(no changes)"}\n` +
-          `${d.truncated ? `\n(Diff truncated at ${max_chars} characters: read the files in the worktree directly.)\n` : ""}\n${d.diff}`,
-      );
+        `Worktree (read files / run tests here): ${w.worktree}\n` +
+        `Comparing: ${label}\n\n` +
+        `Worker summary:\n${t.summary ?? "(none)"}\n\n` +
+        `Changed files (${d.files.length}):\n${d.stat || "(no changes)\n"}`;
+
+      if (!files?.length && d.totalChars > INLINE_DIFF_CHARS) {
+        return text(
+          `${head}\nThe patch is ${d.totalChars} characters, so it is not shown. Call get_task_diff again with ` +
+            `\`files\` for the paths you want to review, or read them in the worktree.`,
+        );
+      }
+      const cut = d.truncated ? `\n(Patch cut at ${max_chars} of ${d.totalChars} characters: ask for fewer files, or read them in the worktree.)\n` : "";
+      return text(`${head}${cut}\n${d.diff || "(empty patch)"}`);
     }),
   );
 
@@ -204,11 +237,15 @@ export function registerLeadTools(server: McpServer) {
       if (t.review_round >= c.maxRounds) {
         return fail(`Task #${t.id} has used all ${c.maxRounds} review rounds. Fix the rest yourself, approve it, or ask the user.`);
       }
+      // Remember what the lead has reviewed, so the next get_task_diff can show only what changed since.
+      const w = getAgent(c.db, t.worker);
+      const reviewTree = w?.worktree ? snapshotTree(w.worktree) : null;
       updateTask(c.db, t.id, {
         status: "changes_requested",
         feedback,
         review_round: t.review_round + 1,
         stall_nudges: 0,
+        review_tree: reviewTree,
       });
       postMessage(c.db, { from: LEAD, to: t.worker, kind: "changes_requested", taskId: t.id, body: feedback });
       const sent = await deliver(t.worker);

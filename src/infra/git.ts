@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { must, run } from "./shell.js";
 
@@ -68,28 +69,55 @@ export function discardChanges(dir: string, commit: string): void {
   must("git", ["clean", "-fd"], { cwd: dir });
 }
 
-/** Mark untracked files as intent-to-add so that `git diff` shows them. */
-function intentToAddUntracked(dir: string): void {
-  const out = must("git", ["ls-files", "--others", "--exclude-standard", "-z"], { cwd: dir });
-  const files = out.split("\0").filter(Boolean);
-  if (files.length) run("git", ["add", "--intent-to-add", "--", ...files], { cwd: dir });
+/**
+ * Snapshot the whole worktree (tracked changes and new, non-ignored files) as a git tree object, and
+ * return its hash. Works on a temporary copy of the index, so the worker's own index and files are
+ * left untouched. The tree is unreachable and survives until `git gc` prunes it (2 weeks by default).
+ */
+export function snapshotTree(dir: string): string {
+  const rel = must("git", ["rev-parse", "--git-path", "index"], { cwd: dir }).trim();
+  const realIndex = path.resolve(dir, rel);
+  const tmpIndex = path.join(os.tmpdir(), `agent-bus-index-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const env = { GIT_INDEX_FILE: tmpIndex };
+  try {
+    // Starting from a copy of the real index keeps git's stat cache, so unchanged files are not re-hashed.
+    if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, tmpIndex);
+    else must("git", ["read-tree", "HEAD"], { cwd: dir, env });
+    must("git", ["add", "-A"], { cwd: dir, env });
+    return must("git", ["write-tree"], { cwd: dir, env }).trim();
+  } finally {
+    fs.rmSync(tmpIndex, { force: true });
+  }
 }
 
-export interface DiffResult {
+/** Whether an object (commit or tree) still exists, e.g. a snapshot that `git gc` may have pruned. */
+export function objectExists(dir: string, rev: string): boolean {
+  return run("git", ["cat-file", "-e", rev], { cwd: dir }).ok;
+}
+
+export interface TreeDiff {
+  /** `git diff --stat` output for the whole change (not limited by `files`). */
   stat: string;
-  diff: string;
-  truncated: boolean;
+  /** Every changed path. */
   files: string[];
+  /** Patch text, limited to `files` when given, cut at `maxChars`. */
+  diff: string;
+  /** Length of the patch before it was cut. */
+  totalChars: number;
+  truncated: boolean;
 }
 
-/** Diff of a worktree (uncommitted changes and new files included) against the task's base commit. */
-export function worktreeDiff(dir: string, base: string, maxChars: number): DiffResult {
-  intentToAddUntracked(dir);
-  const stat = must("git", ["diff", "--stat", base], { cwd: dir });
-  const files = must("git", ["diff", "--name-only", base], { cwd: dir }).split("\n").filter(Boolean);
-  const full = must("git", ["diff", base], { cwd: dir });
+/**
+ * Diff between two tree-ish objects (a commit or a snapshot tree). Paths in `only` are taken literally
+ * (no globs). Callers decide whether to show the patch or just the stat.
+ */
+export function treeDiff(dir: string, from: string, to: string, maxChars: number, only?: string[]): TreeDiff {
+  const git = (args: string[]) => must("git", ["--literal-pathspecs", ...args], { cwd: dir });
+  const stat = git(["diff", "--stat=120", from, to]);
+  const files = git(["diff", "--name-only", from, to]).split("\n").filter(Boolean);
+  const full = git(["diff", from, to, ...(only?.length ? ["--", ...only] : [])]);
   const truncated = full.length > maxChars;
-  return { stat, files, diff: truncated ? full.slice(0, maxChars) : full, truncated };
+  return { stat, files, diff: truncated ? full.slice(0, maxChars) : full, totalChars: full.length, truncated };
 }
 
 /** Fallback identity for repos (e.g. CI) that have no user.email configured. */

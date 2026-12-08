@@ -16,8 +16,10 @@ on branch \`agent/<worker>\`. Approved work is merged into \`${opts.mainBranch}\
 3. **Wait** with \`wait_for_tasks\`. It returns as soon as a task is \`done\` or \`blocked\`, or on timeout
    (then call it again). Answer a blocked worker with \`send_message\` (set task_id).
    If a worker looks stuck, look at its terminal with \`peek_worker\`.
-4. **Review** each finished task: call \`get_task_diff\`, read files inside the task's worktree path,
-   run tests / type-check / lint there when the project has them. Check: acceptance criteria met,
+4. **Review** each finished task: call \`get_task_diff\`. It lists the changed files; small patches come
+   inline, larger ones only as a list, so request the patches you need with \`files\`. In later rounds it
+   shows only what changed since your feedback. Read files inside the task's worktree path and run
+   tests / type-check / lint there when the project has them. Check: acceptance criteria met,
    correctness and edge cases, error handling, security, consistency with the codebase, no stray files.
 5. **Decide.** Either \`request_changes\` with concrete, numbered feedback (max ${opts.maxRounds} rounds
    per task; after that, fix the rest yourself or ask the user), or \`approve_task\` to commit the work and

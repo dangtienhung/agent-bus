@@ -1,9 +1,15 @@
 // Unit tests for pure helpers, run against the compiled build (npm run build first).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import Database from "better-sqlite3";
+import { openDb } from "../dist/core/db.js";
 import { summarize } from "../dist/core/delivery.js";
 import { intOpt, opt } from "../dist/commands/args.js";
+import { snapshotTree, treeDiff } from "../dist/infra/git.js";
 import { shq, tomlStr } from "../dist/infra/shell.js";
 
 const msg = (kind, extra = {}) => ({ id: 1, from_agent: "codex-1", to_agent: "lead", kind, task_id: 7, body: "", ...extra });
@@ -48,4 +54,60 @@ test("shq survives bash round-trips", () => {
 
 test("tomlStr escapes quotes and backslashes", () => {
   assert.equal(tomlStr('a "b" \\c'), '"a \\"b\\" \\\\c"');
+});
+
+test("openDb adds columns missing from a bus.db created by an older version", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bus-db-"));
+  try {
+    const old = new Database(path.join(dir, "bus.db"));
+    old.exec(`CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, brief TEXT NOT NULL,
+      worker TEXT NOT NULL, status TEXT NOT NULL, base_commit TEXT NOT NULL, summary TEXT, feedback TEXT,
+      review_round INTEGER NOT NULL DEFAULT 0, stall_nudges INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')))`);
+    old.prepare("INSERT INTO tasks(title, brief, worker, status, base_commit) VALUES('t', 'b', 'codex-1', 'done', 'abc')").run();
+    old.close();
+
+    const db = openDb(dir);
+    const cols = db.prepare("PRAGMA table_info(tasks)").all().map((c) => c.name);
+    assert.ok(cols.includes("review_tree"));
+    assert.equal(db.prepare("SELECT review_tree FROM tasks WHERE id = 1").get().review_tree, null, "existing rows are kept");
+    db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("snapshotTree + treeDiff: new files, literal paths, incremental diffs, index untouched", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bus-unit-"));
+  const git = (...a) => execFileSync("git", a, { cwd: dir, encoding: "utf8" });
+  try {
+    git("init", "-q", "-b", "main");
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init");
+    const base = git("rev-parse", "HEAD").trim();
+    fs.writeFileSync(path.join(dir, "a.txt"), "one\n");
+    fs.writeFileSync(path.join(dir, "*.txt"), "glob-looking name\n");
+    fs.writeFileSync(path.join(dir, ".gitignore"), "ignored.log\n");
+    fs.writeFileSync(path.join(dir, "ignored.log"), "noise\n");
+    const statusBefore = git("status", "--porcelain");
+
+    const t1 = snapshotTree(dir);
+    assert.equal(git("status", "--porcelain"), statusBefore, "the worker's index must not change");
+    let d = treeDiff(dir, base, t1, 100000);
+    assert.deepEqual(d.files.sort(), ["*.txt", ".gitignore", "a.txt"]);
+    assert.doesNotMatch(d.diff, /noise/, "ignored files are not part of the snapshot");
+
+    d = treeDiff(dir, base, t1, 100000, ["*.txt"]);
+    assert.match(d.diff, /glob-looking name/);
+    assert.doesNotMatch(d.diff, /\+one/, "paths are literal, not globs");
+
+    fs.writeFileSync(path.join(dir, "a.txt"), "two\n");
+    d = treeDiff(dir, t1, snapshotTree(dir), 100000);
+    assert.deepEqual(d.files, ["a.txt"]);
+    assert.match(d.diff, /-one\n\+two/);
+
+    d = treeDiff(dir, base, snapshotTree(dir), 10);
+    assert.ok(d.truncated && d.diff.length === 10 && d.totalChars > 10);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

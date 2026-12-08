@@ -36,7 +36,8 @@ Conventions:
 - Each agent runs its own process. Anything another agent must see goes through SQLite, never through module state.
 - Hooks must never make an agent's session fail: catch, log to `.agent-bus/logs/hooks.log`, exit 0.
 - Text an agent reads (prompts, tool descriptions, `[agent-bus]` notices) is part of the behaviour: change it deliberately.
-- The database has no migrations. If you add a column, handle `bus.db` files created by earlier versions.
+- Adding a database column: put it in `SCHEMA` and append it to `COLUMNS_ADDED` in `src/core/db.ts`, so existing `bus.db` files get it too.
+- What the lead reads costs tokens. Keep tool results short, and prefer letting the lead ask for more (as `get_task_diff` does with `files`) over sending everything up front.
 
 ## Pull requests
 
