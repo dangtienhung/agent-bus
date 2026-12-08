@@ -139,6 +139,7 @@ status=$?
 ${shq(node)} ${shq(CLI_ENTRY)} mark-stopped lead >/dev/null 2>&1
 echo
 echo "[agent-bus] Claude lead exited (exit $status)."
+echo "[agent-bus] Restart it here: bash .agent-bus/run/lead.sh   (or close everything: agent-bus down)"
 exec "\${SHELL:-bash}"
 `;
   const leadFile = path.join(p.run, "lead.sh");
