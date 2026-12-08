@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { BUS_DIR_NAME, paths } from "../core/context.js";
 import { openDb, setMeta } from "../core/db.js";
-import { currentBranch, excludeLocally, gitRoot, hasCommits } from "../infra/git.js";
+import { currentBranch, excludeLocally, gitRoot, hasCommits, uncommitted } from "../infra/git.js";
 import { resolveBin, shq, which } from "../infra/shell.js";
 import { Tmux } from "../infra/tmux.js";
 import { leadPrompt } from "../prompts/lead.js";
@@ -60,6 +60,14 @@ export function up(args: string[]): void {
   const p = paths(dir);
   for (const d of [p.worktrees, p.run, p.logs]) fs.mkdirSync(d, { recursive: true });
   excludeLocally(root, `${BUS_DIR_NAME}/`);
+  const dirty = uncommitted(root).length;
+  if (dirty > 0) {
+    console.warn(
+      `⚠ ${dirty} uncommitted change(s) in ${root}. Workers start from the last commit and will not see them, and ` +
+        `approved work is merged into this checkout. Commit or stash first, or try agent-bus in a separate worktree:\n` +
+        `  git worktree add -b agent-bus-try ../${path.basename(root)}-agent-bus && cd ../${path.basename(root)}-agent-bus && agent-bus up`,
+    );
+  }
 
   const session = opt(args, "--session") ?? `agents-${path.basename(root).replace(/[^A-Za-z0-9_-]/g, "_")}`;
   const tmuxBin = resolveBin("tmux");

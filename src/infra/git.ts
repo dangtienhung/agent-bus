@@ -54,6 +54,11 @@ export function removeWorktree(root: string, dir: string): void {
   run("git", ["worktree", "prune"], { cwd: root });
 }
 
+/** Paths with uncommitted changes (`git status --porcelain`), untracked files included. */
+export function uncommitted(dir: string): string[] {
+  return must("git", ["status", "--porcelain"], { cwd: dir }).split("\n").filter(Boolean);
+}
+
 export function isClean(dir: string): boolean {
   return must("git", ["status", "--porcelain"], { cwd: dir }).trim() === "";
 }
