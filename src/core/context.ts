@@ -24,6 +24,8 @@ export interface Ctx {
   /** Shell command `approve_task` runs in the worktree before merging; "" when none. */
   checkCmd: string;
   checkTimeoutSec: number;
+  /** Type urgent notices into a busy worker's pane (Codex injects them into the running turn). */
+  steerWorkers: boolean;
   /** PATH of the user's shell when `up` ran. */
   pathEnv: string;
 }
@@ -44,6 +46,7 @@ export function ctx(): Ctx {
     maxRounds: Number(getMeta(db, "max_rounds") ?? 3),
     checkCmd: getMeta(db, "check_cmd") ?? "",
     checkTimeoutSec: Number(getMeta(db, "check_timeout_sec") ?? 600),
+    steerWorkers: (getMeta(db, "codex_steer") ?? "1") !== "0",
     pathEnv: getMeta(db, "path_env") ?? process.env.PATH ?? "",
   };
   return cached;

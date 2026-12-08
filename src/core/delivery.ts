@@ -8,6 +8,13 @@ export const BUS = "agent-bus";
 /** Message kinds that a worker answers by calling `get_task` (everything else: `read_inbox`). */
 const TASK_KINDS = new Set(TASK_NOTICE_KINDS);
 
+/**
+ * Kinds typed into a worker's pane even while it is busy. In Codex's TUI, Enter during a running turn
+ * injects the text into that turn ("steer"), so the worker sees the change at its next step instead
+ * of after it has finished (and reported) the old version. Other kinds only matter between turns.
+ */
+export const STEER_KINDS: readonly string[] = ["task_amended", "task_cancelled", "message"];
+
 function describe(m: Message): string {
   const t = m.task_id ? ` task #${m.task_id}` : "";
   switch (m.kind) {
@@ -51,7 +58,8 @@ export function summarize(msgs: Message[], forLead: boolean): string {
 
 /**
  * Wake an agent up: if it is idle and has undelivered messages, type a one-line notice into its pane
- * and mark it busy. A busy agent keeps its messages queued until a hook reports it idle again.
+ * and mark it busy. A busy agent keeps its messages queued until a hook reports it idle again, except
+ * that a busy worker gets STEER_KINDS at once (unless steering is off), mid-turn.
  * The claim runs in an IMMEDIATE transaction so two processes never deliver the same messages.
  */
 export async function deliver(name: string): Promise<boolean> {
@@ -59,8 +67,11 @@ export async function deliver(name: string): Promise<boolean> {
   const claim = c.db
     .transaction(() => {
       const a = getAgent(c.db, name);
-      if (!a || a.status !== "idle") return null;
-      const msgs = undelivered(c.db, name);
+      if (!a || (a.status !== "idle" && a.status !== "busy")) return null;
+      const steer = a.status === "busy";
+      if (steer && (a.role === "lead" || !c.steerWorkers)) return null;
+      let msgs = undelivered(c.db, name);
+      if (steer) msgs = msgs.filter((m) => STEER_KINDS.includes(m.kind));
       if (msgs.length === 0) return null;
       if (!c.tmux.paneAlive(a.pane_id)) {
         setAgentStatus(c.db, name, "stopped");

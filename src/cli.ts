@@ -29,6 +29,7 @@ Environment (read by \`up\`):
   AGENT_BUS_CLAUDE_BIN      default: claude
   AGENT_BUS_CLAUDE_ARGS     extra Claude flags, e.g. "--model opus" (${BYPASS_CLAUDE_ARGS} is added unless --safe)
   AGENT_BUS_CODEX_TRUST=0   do not mark worker worktrees as trusted in Codex
+  AGENT_BUS_CODEX_STEER=0   hold task updates for a busy worker until its turn ends (default: typed at once)
   AGENT_BUS_ENTER_DELAY_MS  default: 700, pause before Enter when typing into a pane
   AGENT_BUS_CHECK_CMD       same as --check
   AGENT_BUS_CHECK_TIMEOUT_SEC  default: ${DEFAULT_CHECK_TIMEOUT_SEC}, the check command is killed after this

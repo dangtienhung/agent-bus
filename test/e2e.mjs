@@ -277,9 +277,13 @@ try {
   await waitFor(() => capture(w.pane_id).includes("reminder about task #2. Call get_task now."), "worker is reminded to report");
   console.log("  codex-1 pane got the reminder ✓");
 
-  step("User adds a requirement mid-task → amend_task; report_done refused until the worker reads it");
+  step("User adds a requirement mid-task → amend_task reaches the busy worker at once; report_done refused until read");
+  assert.equal(db().agents.find((a) => a.name === "codex-1").status, "busy", "the worker is mid-turn");
   out = await call(L, "amend_task", { task_id: 2, note: "Also export a default object with all functions." });
-  assert.match(out, /Task #2 updated/);
+  assert.match(out, /Task #2 updated\. codex-1 was told now/);
+  // Typed into the running turn (Codex's Enter = steer), not held until the turn ends.
+  await waitFor(() => capture(w.pane_id).includes("CODEX GOT: [agent-bus] the lead updated the requirements of task #2. Call get_task now."), "busy worker gets the update mid-turn");
+  assert.equal(db().agents.find((a) => a.name === "codex-1").status, "busy");
   out = await callErr(W, "report_done", { task_id: 2, summary: "Added mul to app.js" });
   assert.match(out, /added 1 update\(s\) to task #2/);
   out = await call(W, "get_task");

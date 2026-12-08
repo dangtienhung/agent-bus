@@ -30,7 +30,7 @@
    `get_task_diff` also says whether the task still merges cleanly, since other tasks may have been merged in the meantime. If it would conflict, Claude calls `request_changes` with `update_base: true`: the bus moves the worker's changes onto the latest branch, and the worker resolves the conflict markers before anything is committed.
 5. Claude sums up for you.
 
-**Changed your mind while a worker is busy?** Just type the addition into the lead pane. The lead sees it within about two minutes (when its current `wait_for_tasks` returns) and either amends the running task (`amend_task`: the worker cannot report done before reading the update), folds it into its review feedback, or cancels and re-delegates the task.
+**Changed your mind while a worker is busy?** Just type the addition into the lead pane. The lead sees it within about two minutes (when its current `wait_for_tasks` returns) and either amends the running task (`amend_task`: the update is typed into the worker's pane at once, and Codex takes it into the turn it is running; the worker cannot report done before reading it), folds it into its review feedback, or cancels and re-delegates the task.
 
 Agents share structured data (tasks, feedback, messages) through one MCP server backed by SQLite, and are woken up by a one-line `[agent-bus] ...` notice typed into their pane when they are idle. See [docs/architecture.md](docs/architecture.md) for the details.
 
@@ -105,6 +105,7 @@ Environment variables read by `agent-bus up`:
 | `AGENT_BUS_CLAUDE_ARGS` | (empty) | Extra Claude flags, e.g. `--model opus`. `--dangerously-skip-permissions` is added unless `--safe` |
 | `AGENT_BUS_CODEX_BIN` / `AGENT_BUS_CLAUDE_BIN` | `codex` / `claude` | |
 | `AGENT_BUS_CODEX_TRUST` | `1` | Mark worker worktrees as trusted so Codex does not prompt at startup |
+| `AGENT_BUS_CODEX_STEER` | `1` | Type task updates, cancellations and lead messages into a busy worker's pane at once (Codex injects them into the running turn). `0` holds them until the turn ends |
 | `AGENT_BUS_ENTER_DELAY_MS` | `700` | Pause before Enter when typing into a pane. Raise it if a TUI swallows the Enter |
 | `AGENT_BUS_CHECK_CMD` | (none) | Same as `up --check`: shell command that must pass before `approve_task` merges |
 | `AGENT_BUS_CHECK_TIMEOUT_SEC` | `600` | The check is killed (and the approval refused) after this many seconds |
@@ -125,7 +126,8 @@ The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in
 ## Limitations
 
 - **Tested end to end with real tmux, git and MCP**, but with Claude and Codex replaced by fake agents (`npm test`). The `-c` overrides have been parsed successfully by a real Codex. On your first run with real agents, check that the `[agent-bus] ...` line typed into a TUI is submitted; if not, raise `AGENT_BUS_ENTER_DELAY_MS`.
-- If you are typing into a worker pane at the moment the bus types a notice, the two texts get mixed. Type into the lead pane, not into workers.
+- If you are typing into a worker pane at the moment the bus types a notice, the two texts get mixed. Type into the lead pane, not into workers. Notices can reach a worker at any time, not only between turns.
+- Mid-turn updates rely on Codex's TUI: Enter while it works adds the text to the running turn (Codex 0.166 does this by default). An older Codex that queues the text instead still gets it, at the end of the turn.
 - `-c notify=...` overrides the `notify` in your `~/.codex/config.toml`, **only for worker sessions**.
 - With `--safe`, workers have no network (`workspace-write` sandbox). Commands that need the network fail and Codex sees the error; they do not hang.
 - Conflicts are detected before approval (needs git ≥ 2.38) and sent back to the worker. If a merge still fails (e.g. you committed to the branch in the meantime), the bus runs `merge --abort` and tells the lead. The lead refuses to merge while your main repo is on a different branch than the one `agent-bus up` started on.

@@ -91,6 +91,7 @@ export function up(args: string[]): void {
     codex_bin: codexBin,
     codex_args: process.env.AGENT_BUS_CODEX_ARGS ?? (safe ? SAFE_CODEX_ARGS : BYPASS_CODEX_ARGS),
     codex_trust: process.env.AGENT_BUS_CODEX_TRUST ?? "1",
+    codex_steer: process.env.AGENT_BUS_CODEX_STEER ?? "1",
     path_env: process.env.PATH ?? "",
     session,
     permission_mode: safe ? "safe" : "bypass",

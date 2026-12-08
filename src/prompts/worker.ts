@@ -15,4 +15,6 @@ export const WORKER_RULES = `Rules for workers:
 - When finished, call \`report_done\` with: what you changed (files), decisions you made, how you tested, open issues.
 - If a requirement is unclear or you need a decision, call \`report_blocked\` with a precise question, then stop and wait.
 - After reporting, stop and wait. New instructions arrive as "[agent-bus] ..." messages: then call \`get_task\`
-  (for task / review feedback) or \`read_inbox\` (for chat messages).`;
+  (for task / review feedback) or \`read_inbox\` (for chat messages).
+- An "[agent-bus] ..." message can also arrive while you are working: the lead changed or cancelled your task, or
+  answered you. Call the tool it names right away, then continue with the updated task (or stop, if cancelled).`;

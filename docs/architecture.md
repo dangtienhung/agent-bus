@@ -49,7 +49,7 @@ The `meta` table holds the session configuration written once by `up`: repo root
 
 An agent only reacts while it is in a turn, so every agent has a status: `idle`, `busy` or `stopped`.
 
-- `deliver(name)` claims undelivered messages in an `IMMEDIATE` transaction. If the agent is idle, it marks them delivered, sets the agent busy and types one line, `[agent-bus] ...`, into its pane. A busy agent keeps its messages queued.
+- `deliver(name)` claims undelivered messages in an `IMMEDIATE` transaction. If the agent is idle, it marks them delivered, sets the agent busy and types one line, `[agent-bus] ...`, into its pane. A busy agent keeps its messages queued, with one exception: a busy **worker** gets `STEER_KINDS` (`task_amended`, `task_cancelled`, lead `message`) at once. In Codex's TUI, Enter during a running turn injects the text into that turn, so the worker reacts at its next step instead of finishing the old version first. `AGENT_BUS_CODEX_STEER=0` (`meta.codex_steer`) turns this off. The lead is never typed into while busy: that pane is where the user types.
 - **Codex** runs `hook codex-notify` at the end of each turn (`agent-turn-complete`). The hook marks the worker idle and delivers what is queued. If the worker ended its turn without `report_done` / `report_blocked`, the bus sends a reminder (twice at most), then tells the lead with a `worker_stalled` message.
 - **Claude**: `UserPromptSubmit` marks the lead busy. `Stop` either blocks the stop with `{"decision":"block","reason":"[agent-bus] ..."}` when messages are waiting, so Claude keeps working, or marks the lead idle.
 - Hooks never fail the agent's session: errors are logged to `logs/hooks.log` and the process exits 0.
@@ -72,7 +72,9 @@ any open status ──cancel_task / stop_worker──► cancelled
 
 ## Updating a running task
 
-`amend_task` stores the lead's note as a `task_amended` message for the worker. `get_task` lists every such note after the brief ("Updates from the lead"), and reading the task marks them read. `report_done` is refused while the worker has unread updates for that task, so a worker that was busy when the update arrived applies it in the same turn, before the lead reviews anything.
+`amend_task` stores the lead's note as a `task_amended` message for the worker and types a notice into the worker's pane at once, even mid-turn (see above). `get_task` lists every such note after the brief ("Updates from the lead"), and reading the task marks them read. `report_done` is refused while the worker has unread updates for that task: a safety net for a notice that got lost (e.g. typed while Codex was still starting) or a Codex that only queues it, so the update is applied before the lead reviews anything.
+
+A Codex `PostToolUse` hook returning `additionalContext` would be another way in, but non-managed hooks need manual trust, and skipping it (`--dangerously-bypass-hook-trust`) would also run any untrusted hook that the repository itself ships. agent-bus does not use Codex hooks.
 
 ## Waiting for workers
 
