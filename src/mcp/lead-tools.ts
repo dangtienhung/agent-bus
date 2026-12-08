@@ -10,14 +10,24 @@ import {
   OPEN_TASK_STATUSES,
   postMessage,
   readInbox,
+  setAgentStatus,
   setCurrentTask,
   updateTask,
   WORKING_TASK_STATUSES,
   type Task,
 } from "../core/db.js";
 import { LEAD, deliver } from "../core/delivery.js";
-import { activeWorkers, launchWorker, prepareWorker, refreshWorktree, reusable, stopWorker } from "../core/workers.js";
-import { commitAll, mergeBranch, worktreeDiff } from "../infra/git.js";
+import { cancelTask } from "../core/tasks.js";
+import {
+  activeWorkers,
+  launchWorker,
+  prepareWorker,
+  refreshWorktree,
+  reportWorkerStopped,
+  reusable,
+  stopWorker,
+} from "../core/workers.js";
+import { commitAll, currentBranch, mergeBranch, worktreeDiff } from "../infra/git.js";
 import { sleep } from "../infra/shell.js";
 import { fail, fmtMessages, fmtTask, requireTask, safe, text } from "./result.js";
 
@@ -71,7 +81,13 @@ export function registerLeadTools(server: McpServer) {
 
       if (fresh) {
         // A new worker's start prompt already tells it to call get_task.
-        launchWorker(getAgent(c.db, agentName)!);
+        try {
+          launchWorker(getAgent(c.db, agentName)!);
+        } catch (e) {
+          // Do not leave a task and a worker that will never start behind: they would hold a slot forever.
+          stopWorker(agentName, true);
+          throw e;
+        }
       } else {
         postMessage(c.db, { from: LEAD, to: agentName, kind: "task_assigned", taskId: id, body: title });
         await deliver(agentName);
@@ -102,31 +118,46 @@ export function registerLeadTools(server: McpServer) {
         const tasks: Task[] = task_ids?.length
           ? task_ids.map((id) => getTask(c.db, id)).filter((t): t is Task => !!t)
           : listTasks(c.db, { statuses: OPEN_TASK_STATUSES });
-        const ready = tasks.filter((t) => t.status === "done" || t.status === "blocked");
-        const dead = tasks.filter((t) => {
-          if (!WORKING_TASK_STATUSES.includes(t.status)) return false;
+        // A worker whose pane died never reports: turn that into a (one-time) message for the lead.
+        let inFlight = 0;
+        for (const t of tasks) {
+          if (!WORKING_TASK_STATUSES.includes(t.status)) continue;
           const w = getAgent(c.db, t.worker);
-          return !w || w.status === "stopped" || (w.pane_id !== null && !c.tmux.paneAlive(w.pane_id));
-        });
-        const unread = countUnread(c.db, LEAD, { excludeKinds: ["task_done", "task_blocked"] });
+          if (!w || w.status === "stopped" || (w.pane_id !== null && !c.tmux.paneAlive(w.pane_id))) {
+            if (w) {
+              setAgentStatus(c.db, w.name, "stopped");
+              reportWorkerStopped(w.name);
+            }
+          } else {
+            inFlight++;
+          }
+        }
+        // Return on NEW events only (unread messages). Tasks already reported but not yet reviewed are
+        // listed in the result, but they do not make this call return at once again.
+        const unread = countUnread(c.db, LEAD);
+        const nothingToWaitFor = inFlight === 0;
 
-        if (ready.length || dead.length || unread > 0 || tasks.length === 0 || Date.now() >= deadline) {
+        if (unread > 0 || nothingToWaitFor || Date.now() >= deadline) {
           const inbox = readInbox(c.db, LEAD);
+          const fresh = (t: Task, kind: string) => inbox.some((m) => m.task_id === t.id && m.kind === kind);
           const lines: string[] = [];
           if (tasks.length === 0) lines.push("No tasks are running.");
-          for (const t of ready) {
-            if (t.status === "done") {
+          for (const t of tasks) {
+            if (t.status === "done" && fresh(t, "task_done")) {
               lines.push(`✔ Task #${t.id} "${t.title}" (${t.worker}) is done and needs review.\nWorker summary:\n${t.summary ?? "(none)"}`);
-            } else {
+            } else if (t.status === "blocked" && fresh(t, "task_blocked")) {
               const q = inbox.filter((m) => m.task_id === t.id && m.kind === "task_blocked").pop();
-              lines.push(`⚠ Task #${t.id} "${t.title}" (${t.worker}) is blocked. Question: ${q?.body ?? t.summary ?? "(see read_inbox)"}`);
+              lines.push(`⚠ Task #${t.id} "${t.title}" (${t.worker}) is blocked. Question: ${q?.body ?? "(see read_inbox)"}`);
             }
           }
-          for (const t of dead) lines.push(`✖ Worker ${t.worker} stopped while task #${t.id} is still ${t.status}.`);
           const chat = inbox.filter((m) => m.kind !== "task_done" && m.kind !== "task_blocked");
           if (chat.length) lines.push(`Messages:\n${fmtMessages(chat)}`);
-          if (!ready.length && !dead.length && !chat.length && tasks.length) {
-            lines.push(`${timeout_sec}s passed and no task has finished. Call wait_for_tasks again (or peek_worker to check progress).`);
+          const pending = tasks.filter((t) => (t.status === "done" && !fresh(t, "task_done")) || (t.status === "blocked" && !fresh(t, "task_blocked")));
+          if (pending.length) {
+            lines.push(`Still waiting for you: ${pending.map((t) => `#${t.id} (${t.status})`).join(", ")}. Review or answer them.`);
+          }
+          if (!inbox.length && tasks.some((t) => WORKING_TASK_STATUSES.includes(t.status))) {
+            lines.push(`${timeout_sec}s passed with no new event. Call wait_for_tasks again (or peek_worker to check progress).`);
           }
           lines.push(`\nStatus:\n${tasks.map(fmtTask).join("\n") || "(none)"}`);
           return text(lines.join("\n\n"));
@@ -199,6 +230,15 @@ export function registerLeadTools(server: McpServer) {
       const c = ctx();
       const t = requireTask(task_id);
       if (t.status !== "done") return fail(`Task #${t.id} is ${t.status}; only a done task can be approved.`);
+      if (merge) {
+        const branch = currentBranch(c.root);
+        if (branch !== c.mainBranch) {
+          return fail(
+            `The main repo is on ${branch ?? "a detached HEAD"}, not ${c.mainBranch}. ` +
+              `Ask the user to check out ${c.mainBranch} again, or approve with merge=false and merge by hand.`,
+          );
+        }
+      }
       const w = getAgent(c.db, t.worker)!;
       const committed = commitAll(w.worktree!, commit_message ?? `${t.title}\n\nagent-bus task #${t.id} by ${t.worker}`);
       let note = committed ? `Committed on ${w.branch}.` : `Nothing to commit.`;
@@ -218,6 +258,17 @@ export function registerLeadTools(server: McpServer) {
       setCurrentTask(c.db, t.worker, null);
       return text(`Task #${t.id} → ${status}. ${note}`);
     }),
+  );
+
+  server.registerTool(
+    "cancel_task",
+    {
+      description:
+        "Cancel an open task (e.g. its worker died, or the plan changed). Frees the worker, DISCARDS its uncommitted " +
+        "changes in the worktree, and tells it to stop. Delegate the work again afterwards if it is still needed.",
+      inputSchema: { task_id: z.number().int(), reason: z.string().default("") },
+    },
+    safe(async ({ task_id, reason }: { task_id: number; reason: string }) => text(await cancelTask(requireTask(task_id), reason))),
   );
 
   server.registerTool(

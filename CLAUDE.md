@@ -14,17 +14,20 @@ The project is in English: code, comments, CLI output, tool results, prompts and
 npm install
 npm run build        # clean dist/, tsc, chmod +x dist/cli.js
 npm run typecheck    # tsc --noEmit
-npm test             # build, then node test/e2e.mjs
+npm test             # build, then unit tests, then e2e
+npm run test:unit    # node --test test/unit.test.mjs (needs a build: it imports dist/)
+npm run test:e2e     # node test/e2e.mjs (needs a build)
+node --test --test-name-pattern="summarize" test/unit.test.mjs   # one unit test
 REAL_CODEX=$(command -v codex) npm test   # also checks a real Codex accepts the generated -c overrides
 ```
 
-- No linter, no unit tests. `test/e2e.mjs` is **one sequential scenario** (individual steps cannot be run alone). It needs `tmux` and `git`, uses a private tmux server (`TMUX_TMPDIR`), real git and real MCP; Claude and Codex are fake scripts that echo what is typed into their pane, and the test plays both agents through MCP clients.
+- No linter. Unit tests cover pure helpers only. `test/e2e.mjs` is **one sequential scenario** (individual steps cannot be run alone). It needs `tmux` and `git`, uses a private tmux server (`TMUX_TMPDIR`), real git and real MCP; Claude and Codex are fake scripts that echo what is typed into their pane, and the test plays both agents through MCP clients.
 - The test asserts on **exact strings**: tool results (`is done`, `Task #2 assigned to codex-1`, `merged`) and pane notices (`[agent-bus] codex-1 finished task #1`, `review feedback for task #1. Call get_task now.`). Changing wording in `src/mcp/` or `src/core/delivery.ts` means updating the test.
 - Node ≥ 22 (`better-sqlite3` 13). ESM with `NodeNext`: relative imports end in `.js`.
 
 ## Layout
 
-`src/cli.ts` is the bin entry (dispatch only). `commands/` (up, status, down, internal hook/register-lead/mark-stopped), `mcp/` (server + lead/worker/shared tools), `hooks/` (Codex notify, Claude Stop/UserPromptSubmit) depend on `core/` (db, context, delivery, workers), which depends on `infra/` (git, tmux, shell). `prompts/` is text only. Keep dependencies pointing that way.
+`src/cli.ts` is the bin entry (dispatch only). `commands/` (up, status, down, internal hook/register-lead/mark-stopped), `mcp/` (server + lead/worker/shared tools), `hooks/` (Codex notify, Claude Stop/UserPromptSubmit) depend on `core/` (db, context, delivery, workers, tasks), which depends on `infra/` (git, tmux, shell). `prompts/` is text only. Keep dependencies pointing that way.
 
 ## Architecture: things that span several files
 
@@ -38,7 +41,11 @@ REAL_CODEX=$(command -v codex) npm test   # also checks a real Codex accepts the
 
 **Waking agents (`core/delivery.ts`, `hooks/`).** Agents have status `idle|busy|stopped`. `deliver()` claims undelivered messages in an `IMMEDIATE` transaction and, if the agent is idle, types one `[agent-bus] ...` line into its pane (`AGENT_BUS_ENTER_DELAY_MS` before Enter). Codex `notify` → idle + deliver, plus reminders (`MAX_REMINDERS = 2`) then `worker_stalled` to the lead when a worker ends a turn without reporting. Claude `Stop` → `{"decision":"block","reason":...}` if messages wait, else idle; `UserPromptSubmit` → busy. Hooks must never fail the agent: errors go to `.agent-bus/logs/hooks.log`, exit 0 (bottom of `cli.ts`).
 
-**Task lifecycle** (`tasks.status`): `assigned` → `in_progress` (worker `get_task`) → `done` | `blocked` → `changes_requested` (lead, capped by `max_rounds`) → … → `approved` | `merged`. Status groups live in `core/db.ts` (`OPEN_TASK_STATUSES`, `WORKING_TASK_STATUSES`). `send_message` from the lead with `task_id` unblocks a `blocked` task.
+**Task lifecycle** (`tasks.status`): `assigned` → `in_progress` (worker `get_task`) → `done` | `blocked` → `changes_requested` (lead, capped by `max_rounds`) → … → `approved` | `merged`; any open status → `cancelled` (`cancel_task`, `stop_worker`). Status groups live in `core/db.ts` (`OPEN_TASK_STATUSES`, `WORKING_TASK_STATUSES`). `send_message` from the lead with `task_id` unblocks a `blocked` task.
+
+**`wait_for_tasks` is edge-triggered**: it returns on an unread lead message, when no task of a live worker is in flight, or on timeout. "New" = unread, so readInbox inside it is what makes an event fire once. Dead workers become a one-time `worker_stopped` message (`reportWorkerStopped`, guarded by `hasMessage`). Do not reintroduce level-triggered checks (e.g. "any task is done"), which made the lead busy-loop.
+
+**Permissions:** by default the lead gets `--dangerously-skip-permissions` and workers `--dangerously-bypass-approvals-and-sandbox` (constants in `commands/up.ts`); `up --safe` / `AGENT_BUS_SAFE_MODE=1` switches to `-s workspace-write -a never`. Codex exits if the bypass flag is combined with `-a`.
 
 **Git (`infra/git.ts`, `core/workers.ts`).** Workers never commit. `worktreeDiff` uses `git add --intent-to-add` so new files show in `git diff <base_commit>`. `approve_task` = `commitAll` on the worker branch + `merge --no-ff` into the checked-out branch, `merge --abort` on conflict. A worker is reused only if `reusable()` (pane alive, no task, clean worktree, branch merged into HEAD); `refreshWorktree` then hard-resets it to the main repo's HEAD.
 

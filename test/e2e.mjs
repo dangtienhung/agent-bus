@@ -66,6 +66,13 @@ async function call(c, tool, args = {}) {
   if (r.isError) throw new Error(`${tool} failed: ${text}`);
   return text;
 }
+/** Call a tool that is expected to fail; returns the error text. */
+async function callErr(c, tool, args = {}) {
+  const r = await c.callTool({ name: tool, arguments: args });
+  const text = r.content.map((x) => x.text).join("\n");
+  if (!r.isError) throw new Error(`${tool} was expected to fail but returned: ${text}`);
+  return text;
+}
 const step = (s) => console.log(`\n▶ ${s}`);
 
 try {
@@ -92,6 +99,8 @@ try {
   const leadArgs = fs.readFileSync(path.join(repo, ".fake-claude-args"), "utf8");
   assert.match(leadArgs, /--mcp-config/);
   assert.match(leadArgs, /you are the LEAD agent/);
+  assert.match(leadArgs, /--dangerously-skip-permissions/);
+  assert.match(upOut.stdout, /without permission prompts/);
   assert.equal(db().meta.find((m) => m.key === "cli").value, CLI, "meta.cli must point at dist/cli.js");
   console.log(`  lead pane ${lead.pane_id}, claude got --mcp-config/--settings/--append-system-prompt ✓`);
 
@@ -111,9 +120,11 @@ try {
   const wt = w.worktree;
   await waitFor(() => capture(w.pane_id).includes("CODEX started"), "fake codex starts");
   const codexArgs = fs.readFileSync(path.join(wt, ".fake-codex-args"), "utf8");
-  for (const needle of ["mcp_servers.agent_bus.command=", "AGENT_NAME=\"codex-1\"", "notify=[", "trust_level=\"trusted\"", "default_tools_approval_mode=\"approve\"", "workspace-write", "get_task"]) {
+  for (const needle of ["mcp_servers.agent_bus.command=", "AGENT_NAME=\"codex-1\"", "notify=[", "trust_level=\"trusted\"", "default_tools_approval_mode=\"approve\"", "--dangerously-bypass-approvals-and-sandbox", "get_task"]) {
     assert.ok(codexArgs.includes(needle), `codex args are missing ${needle}`);
   }
+  // Codex rejects -a together with the bypass flag.
+  assert.ok(!codexArgs.split("\n").includes("-a"), "codex args must not combine -a with the bypass flag");
   if (process.env.REAL_CODEX) {
     // Let the real Codex parse the -c overrides that agent-bus generates.
     const lines = codexArgs.trim().split("\n");
@@ -148,6 +159,14 @@ try {
   assert.match(out, /\+export const sub/);
   console.log("  diff includes app.js + new file app.test.js ✓");
 
+  step("wait_for_tasks does not report the same done task again (no busy loop)");
+  let t0 = Date.now();
+  out = await call(L, "wait_for_tasks", { timeout_sec: 5 });
+  assert.doesNotMatch(out, /is done and needs review/);
+  assert.match(out, /Still waiting for you: #1 \(done\)/);
+  assert.ok(Date.now() - t0 < 4000, "nothing is in flight, so it should return at once");
+  console.log("  second wait lists #1 as pending review instead of reporting it again ✓");
+
   step("Codex ends its turn (notify hook) → idle; lead request_changes → notice typed into the worker");
   let h = cli("hook", "codex-notify", "--agent", "codex-1", JSON.stringify({ type: "agent-turn-complete", "last-assistant-message": "Done." }));
   assert.equal(h.status, 0);
@@ -165,6 +184,11 @@ try {
   step("Lead approve_task → commit + merge into main");
   out = await call(L, "wait_for_tasks", { timeout_sec: 5 });
   assert.match(out, /is done/);
+  sh("git", ["checkout", "-q", "-b", "elsewhere"]);
+  out = await callErr(L, "approve_task", { task_id: 1 });
+  assert.match(out, /on elsewhere, not main/);
+  sh("git", ["checkout", "-q", "main"]);
+  console.log("  approve refuses to merge while the main repo is on another branch ✓");
   out = await call(L, "approve_task", { task_id: 1 });
   console.log(" ", out);
   assert.match(out, /merged/);
@@ -209,6 +233,32 @@ try {
   out = await call(L, "peek_worker", { worker: "codex-1", lines: 20 });
   assert.match(out, /CODEX GOT/);
   console.log(cli("status").stdout);
+
+  step("cancel_task discards the worker's changes, frees it and tells it");
+  fs.writeFileSync(path.join(wt, "stray.js"), "x\n");
+  fs.appendFileSync(path.join(wt, "app.js"), "// work in progress\n");
+  out = await call(L, "cancel_task", { task_id: 2, reason: "plan changed" });
+  assert.match(out, /Task #2 cancelled/);
+  assert.equal(sh("git", ["status", "--porcelain"], wt), "");
+  assert.equal(db().tasks.find((t) => t.id === 2).status, "cancelled");
+  assert.equal(db().agents.find((a) => a.name === "codex-1").current_task, null);
+  cli("hook", "codex-notify", "--agent", "codex-1", JSON.stringify({ type: "agent-turn-complete", "last-assistant-message": "ok" }));
+  await waitFor(() => capture(w.pane_id).includes("the lead cancelled task #2. Call read_inbox now."), "worker is told about the cancellation");
+  console.log("  worktree clean, task cancelled, codex-1 told ✓");
+
+  step("A worker dies mid-task → wait_for_tasks reports it once; cancel_task cleans up");
+  out = await call(L, "delegate_task", { title: "Add div", brief: "Add a div(a, b) function to app.js, exported like the others." });
+  assert.match(out, /Task #3 assigned to codex-1/);
+  tmux("kill-pane", "-t", w.pane_id);
+  out = await call(L, "wait_for_tasks", { timeout_sec: 5 });
+  assert.match(out, /codex-1 stopped while task #3/);
+  t0 = Date.now();
+  out = await call(L, "wait_for_tasks", { timeout_sec: 5 });
+  assert.doesNotMatch(out, /stopped while/);
+  assert.ok(Date.now() - t0 < 4000, "a dead worker's task is not waited on");
+  out = await call(L, "cancel_task", { task_id: 3 });
+  assert.match(out, /Task #3 cancelled/);
+  console.log("  dead worker reported once, then task #3 cancelled ✓");
 
   step("agent-bus down --remove-worktrees");
   await L.close();

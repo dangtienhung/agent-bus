@@ -25,6 +25,8 @@ function describe(m: Message): string {
       return `review feedback for${t}`;
     case "reminder":
       return `reminder about${t}`;
+    case "task_cancelled":
+      return `the lead cancelled${t}`;
     default:
       return `message from ${m.from_agent}${t}`;
   }

@@ -3,7 +3,8 @@
  */
 import { ctx } from "../core/context.js";
 import { setAgentStatus, setMeta } from "../core/db.js";
-import { LEAD } from "../core/delivery.js";
+import { LEAD, deliver } from "../core/delivery.js";
+import { reportWorkerStopped } from "../core/workers.js";
 import { claudeBusy, claudeStop } from "../hooks/claude.js";
 import { codexNotify } from "../hooks/codex.js";
 import { opt } from "./args.js";
@@ -34,6 +35,9 @@ export function registerLead(args: string[]): void {
 }
 
 /** `mark-stopped <name>`: run by a launch script after its agent exits. */
-export function markStopped(args: string[]): void {
-  setAgentStatus(ctx().db, args[0], "stopped");
+export async function markStopped(args: string[]): Promise<void> {
+  const name = args[0];
+  setAgentStatus(ctx().db, name, "stopped");
+  // A worker that exits mid-task will never report: tell the lead now rather than at its next wait.
+  if (name !== LEAD && reportWorkerStopped(name)) await deliver(LEAD);
 }

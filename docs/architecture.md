@@ -14,9 +14,10 @@ src/
     context.ts        per-process session context and state-directory paths
     delivery.ts       waking agents up: one-line notices typed into idle panes
     workers.ts        worker lifecycle: worktree, Codex launch script, pane, reuse, stop
+    tasks.ts          task operations shared by tools (cancel)
   mcp/              MCP server and tools
     server.ts         picks the tool set from AGENT_NAME
-    lead-tools.ts     delegate_task, wait_for_tasks, get_task_diff, request_changes, approve_task, ...
+    lead-tools.ts     delegate_task, wait_for_tasks, get_task_diff, request_changes, approve_task, cancel_task, ...
     worker-tools.ts   get_task, report_done, report_blocked
     shared-tools.ts   send_message, read_inbox, list_status
     result.ts         result helpers and formatting
@@ -24,6 +25,7 @@ src/
   prompts/          lead system prompt, worker start prompt and rules
   infra/            thin wrappers around external tools: git, tmux, child processes
 test/
+  unit.test.mjs     node:test unit tests for pure helpers (run against dist/)
   e2e.mjs           end-to-end scenario with fake agents
 ```
 
@@ -60,14 +62,26 @@ assigned ──get_task──► in_progress ──report_done──► done ─
                             │   └─report_blocked─► blocked
                             │                         │
                             └──── get_task ◄── changes_requested ◄── request_changes
+
+any open status ──cancel_task / stop_worker──► cancelled
 ```
 
 - `request_changes` is limited by `--max-rounds` (3 by default).
 - The lead answering a blocked task with `send_message` (with `task_id`) moves it back to `in_progress`.
-- `wait_for_tasks` polls the database every 2.5 s and returns when a task is `done` or `blocked`, a worker dies, a message arrives, or the timeout passes.
+- `cancel_task` frees the worker, discards its uncommitted changes (`git reset --hard <base> && git clean -fd`) so it can be reused, and tells it to stop. `stop_worker` cancels the worker's open task but keeps its changes.
+
+## Waiting for workers
+
+`wait_for_tasks` polls the database every 2.5 s. It is **edge-triggered**: it returns on a new event, that is an unread message for the lead (`task_done`, `task_blocked`, `worker_stopped`, chat), or when nothing is left in flight, or on timeout. A task that was already reported and is still waiting for review is listed under "Still waiting for you" but does not make the next call return at once, so the lead can review one task while it waits for the others.
+
+A worker that dies mid-task never reports. Its launch script runs `mark-stopped`, which posts a `worker_stopped` message once per task; `wait_for_tasks` does the same when it finds the worker's pane gone (e.g. the pane was killed). Tasks of dead workers no longer count as in flight.
+
+## Permissions
+
+By default the lead runs with `--dangerously-skip-permissions` and workers with `--dangerously-bypass-approvals-and-sandbox` (must be used without `-a`, or Codex exits). `up --safe` switches to normal Claude prompts and `-s workspace-write -a never` for Codex. The mode is stored in `meta.permission_mode`.
 
 ## Git
 
 - Workers never commit. The lead reviews uncommitted changes: `get_task_diff` marks new files with `git add --intent-to-add` so that `git diff <base_commit>` shows them.
-- `approve_task` commits everything in the worktree on the worker branch, then runs `git merge --no-ff` into the branch checked out in the main repo. On conflict it runs `git merge --abort` and reports the conflicting files.
+- `approve_task` refuses to merge when the main repo is no longer on the branch `up` started on. Otherwise it commits everything in the worktree on the worker branch, then runs `git merge --no-ff` into that branch. On conflict it runs `git merge --abort` and reports the conflicting files.
 - A worker is reused only when its pane is alive, it holds no task, its worktree is clean and its branch is already merged into `HEAD`. Before a new task, its worktree is hard-reset to the main repo's `HEAD`.

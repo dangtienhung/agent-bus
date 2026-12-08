@@ -67,7 +67,23 @@ agent-bus status                     # agents and tasks (run from another termin
 agent-bus down                       # close the tmux session, keep worktrees
 agent-bus down --remove-worktrees    # close and clean up worktrees and merged branches
 agent-bus up --max-workers 2 --max-rounds 2
+agent-bus up --safe                  # keep permission prompts and the Codex sandbox
 ```
+
+## Permissions
+
+Agents run unattended, and an approval prompt in a pane nobody watches would stall the whole team. So by default **neither agent asks for permission**:
+
+- Claude lead: `--dangerously-skip-permissions`
+- Codex workers: `--dangerously-bypass-approvals-and-sandbox` (no approvals, **no sandbox**, network allowed)
+
+Only run this on a machine and a repository you are willing to let the agents change. Good to know:
+
+- The first time, Claude shows a warning dialog in the lead pane. Accept it once; Claude remembers it.
+- Claude refuses this mode when run as root or with `sudo`.
+- Nothing is pushed: approved work is merged into your local branch, and you review it before pushing.
+
+`agent-bus up --safe` (or `AGENT_BUS_SAFE_MODE=1`) brings back Claude's permission prompts and runs Codex with `-s workspace-write -a never`: writes only inside its worktree, no network, never asks.
 
 Inside tmux the mouse is on (click to switch panes). `Ctrl-b z` zooms a pane in and out, `Ctrl-b d` detaches (agents keep running; run `agent-bus up` again to reattach).
 
@@ -77,8 +93,9 @@ Environment variables read by `agent-bus up`:
 
 | Variable | Default | Notes |
 |---|---|---|
-| `AGENT_BUS_CODEX_ARGS` | `-s workspace-write -a never` | Add e.g. `-m <model>`, or `-c sandbox_workspace_write.network_access=true` if workers need `npm install` |
-| `AGENT_BUS_CLAUDE_ARGS` | (empty) | e.g. `--model opus` |
+| `AGENT_BUS_SAFE_MODE` | `0` | `1` is the same as `up --safe` (see [Permissions](#permissions)) |
+| `AGENT_BUS_CODEX_ARGS` | `--dangerously-bypass-approvals-and-sandbox` (`-s workspace-write -a never` with `--safe`) | Replaces the default Codex flags. Never combine the bypass flag with `-a`: Codex exits with an error. Add e.g. `-m <model>` |
+| `AGENT_BUS_CLAUDE_ARGS` | (empty) | Extra Claude flags, e.g. `--model opus`. `--dangerously-skip-permissions` is added unless `--safe` |
 | `AGENT_BUS_CODEX_BIN` / `AGENT_BUS_CLAUDE_BIN` | `codex` / `claude` | |
 | `AGENT_BUS_CODEX_TRUST` | `1` | Mark worker worktrees as trusted so Codex does not prompt at startup |
 | `AGENT_BUS_ENTER_DELAY_MS` | `700` | Pause before Enter when typing into a pane. Raise it if a TUI swallows the Enter |
@@ -94,15 +111,16 @@ The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in
 
 | Lead (Claude) | Worker (Codex) | Both |
 |---|---|---|
-| `delegate_task`, `wait_for_tasks`, `get_task_diff`, `request_changes`, `approve_task`, `peek_worker`, `stop_worker` | `get_task`, `report_done`, `report_blocked` | `send_message`, `read_inbox`, `list_status` |
+| `delegate_task`, `wait_for_tasks`, `get_task_diff`, `request_changes`, `approve_task`, `cancel_task`, `peek_worker`, `stop_worker` | `get_task`, `report_done`, `report_blocked` | `send_message`, `read_inbox`, `list_status` |
 
 ## Limitations
 
 - **Tested end to end with real tmux, git and MCP**, but with Claude and Codex replaced by fake agents (`npm test`). The `-c` overrides have been parsed successfully by a real Codex. On your first run with real agents, check that the `[agent-bus] ...` line typed into a TUI is submitted; if not, raise `AGENT_BUS_ENTER_DELAY_MS`.
 - If you are typing into a worker pane at the moment the bus types a notice, the two texts get mixed. Type into the lead pane, not into workers.
 - `-c notify=...` overrides the `notify` in your `~/.codex/config.toml`, **only for worker sessions**.
-- Workers have no network by default (`workspace-write` sandbox). Commands that need the network fail and Codex sees the error; they do not hang.
-- On a merge conflict the bus runs `merge --abort` and tells the lead, who resolves it or re-delegates.
+- With `--safe`, workers have no network (`workspace-write` sandbox). Commands that need the network fail and Codex sees the error; they do not hang.
+- On a merge conflict the bus runs `merge --abort` and tells the lead, who resolves it or re-delegates. The lead refuses to merge while your main repo is on a different branch than the one `agent-bus up` started on.
+- If a worker dies mid-task, the lead is told once and can `cancel_task` (which discards that worker's uncommitted changes) and delegate again.
 - One task per worker at a time; 3 workers max by default.
 
 ## Contributing

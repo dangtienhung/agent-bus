@@ -1,7 +1,22 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ctx, paths } from "./context.js";
-import { getAgent, getMeta, listAgents, requireMeta, setAgentStatus, setCurrentTask, type Agent } from "./db.js";
+import {
+  getAgent,
+  getMeta,
+  getTask,
+  hasMessage,
+  listAgents,
+  OPEN_TASK_STATUSES,
+  postMessage,
+  requireMeta,
+  setAgentStatus,
+  setCurrentTask,
+  updateTask,
+  WORKING_TASK_STATUSES,
+  type Agent,
+} from "./db.js";
+import { LEAD } from "./delivery.js";
 import {
   addWorktree,
   branchExists,
@@ -141,14 +156,42 @@ export function refreshWorktree(a: Agent): string {
   return base;
 }
 
+/**
+ * Tell the lead, once per task, that a worker stopped while it still had work to do.
+ * Called when a worker's launch script exits and when `wait_for_tasks` finds a dead pane.
+ * Returns true when a new message was posted.
+ */
+export function reportWorkerStopped(name: string): boolean {
+  const c = ctx();
+  const a = getAgent(c.db, name);
+  if (!a?.current_task) return false;
+  const t = getTask(c.db, a.current_task);
+  if (!t || !WORKING_TASK_STATUSES.includes(t.status)) return false;
+  if (hasMessage(c.db, { to: LEAD, kind: "worker_stopped", taskId: t.id })) return false;
+  postMessage(c.db, {
+    from: name,
+    to: LEAD,
+    kind: "worker_stopped",
+    taskId: t.id,
+    body: `${name} stopped while task #${t.id} was ${t.status}. Use cancel_task, then delegate the work again.`,
+  });
+  return true;
+}
+
 export function stopWorker(name: string, removeWt: boolean): string {
   const c = ctx();
   const a = getAgent(c.db, name);
   if (!a || a.role !== "worker") throw new Error(`No worker named '${name}'.`);
   if (a.pane_id && c.tmux.paneAlive(a.pane_id)) c.tmux.run(["kill-pane", "-t", a.pane_id]);
   setAgentStatus(c.db, name, "stopped");
-  setCurrentTask(c.db, name, null);
   let note = `Stopped ${name}.`;
+  // A stopped worker will never finish its task: close it so wait_for_tasks stops reporting it.
+  const t = a.current_task ? getTask(c.db, a.current_task) : undefined;
+  if (t && OPEN_TASK_STATUSES.includes(t.status)) {
+    updateTask(c.db, t.id, { status: "cancelled" });
+    note += ` Task #${t.id} cancelled.`;
+  }
+  setCurrentTask(c.db, name, null);
   if (removeWt && a.worktree) {
     removeWorktree(c.root, a.worktree);
     note += deleteMergedBranch(c.root, a.branch!)

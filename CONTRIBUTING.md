@@ -10,12 +10,15 @@ You need Node.js ≥ 22, `git` and `tmux`. Claude Code and Codex are **not** nee
 npm install
 npm run build        # compile src/ to dist/
 npm run typecheck    # type-check only
-npm test             # build, then run the end-to-end test
+npm test             # build, then run unit tests and the end-to-end test
+npm run test:unit    # unit tests only (after a build)
 ```
 
 To try your build against a real project, run `npm link` once, then `agent-bus up` inside any git repo. The generated scripts point at your local `dist/cli.js`, so rebuild after every change; agents that are already running keep the old code until they restart.
 
 ## Tests
+
+`test/unit.test.mjs` uses `node:test` for pure helpers (notice wording, argument parsing, shell and TOML quoting). It imports from `dist/`, so build first.
 
 `test/e2e.mjs` is a single sequential scenario. It starts a private tmux server, creates a throwaway git repo, replaces Claude and Codex with fake scripts that echo what is typed into their pane, and plays both agents through real MCP clients.
 

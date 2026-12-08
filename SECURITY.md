@@ -2,13 +2,13 @@
 
 ## What agent-bus runs on your machine
 
-agent-bus starts AI coding agents that read and write files and run commands in your repository. Before using it, be aware that:
+agent-bus starts AI coding agents that read and write files and run commands in your repository, unattended. Before using it, be aware that:
 
-- Codex workers run with `-s workspace-write -a never` by default: they can write inside their worktree without asking, and have no network access. Changing `AGENT_BUS_CODEX_ARGS` changes that sandbox.
-- The Claude lead runs with your normal Claude Code permissions, plus permission to call the `agent-bus` MCP tools without asking.
+- **By default, no agent asks for permission.** The Claude lead runs with `--dangerously-skip-permissions`, and Codex workers run with `--dangerously-bypass-approvals-and-sandbox`: no approvals, no sandbox, network allowed. Agents can run any command your user account can.
+- `agent-bus up --safe` (or `AGENT_BUS_SAFE_MODE=1`) restores Claude's permission prompts and runs Codex with `-s workspace-write -a never`: Codex can only write inside its worktree and has no network.
 - Approved work is committed and merged into the branch you were on when you ran `agent-bus up`. Nothing is pushed.
 
-Review what agents merge before you push it.
+Use it on a machine and repository you are willing to let the agents change, preferably a disposable VM or container, and review what agents merge before you push it.
 
 ## Reporting a vulnerability
 

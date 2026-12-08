@@ -4,15 +4,16 @@ import path from "node:path";
 import { down } from "./commands/down.js";
 import { hook, markStopped, registerLead } from "./commands/internal.js";
 import { status } from "./commands/status.js";
-import { DEFAULT_CODEX_ARGS, up } from "./commands/up.js";
+import { BYPASS_CLAUDE_ARGS, BYPASS_CODEX_ARGS, SAFE_CODEX_ARGS, up } from "./commands/up.js";
 import { runMcp } from "./mcp/server.js";
 import { VERSION } from "./version.js";
 
 const HELP = `agent-bus ${VERSION}: a Claude Code lead delegates to Codex CLI workers in tmux, then reviews and merges their work.
 
 Usage (run inside your project's git repository):
-  agent-bus up [--max-workers 3] [--max-rounds 3] [--session NAME] [--no-attach]
+  agent-bus up [--max-workers 3] [--max-rounds 3] [--session NAME] [--no-attach] [--safe]
         Open the tmux session. The left pane is the Claude lead; Codex workers appear on the right.
+        Agents run without permission prompts or sandbox unless --safe is given.
   agent-bus status
         Show agents and tasks.
   agent-bus down [--remove-worktrees]
@@ -20,10 +21,11 @@ Usage (run inside your project's git repository):
   agent-bus --version
 
 Environment (read by \`up\`):
+  AGENT_BUS_SAFE_MODE=1     same as --safe
   AGENT_BUS_CODEX_BIN       default: codex
-  AGENT_BUS_CODEX_ARGS      default: "${DEFAULT_CODEX_ARGS}"
+  AGENT_BUS_CODEX_ARGS      default: "${BYPASS_CODEX_ARGS}" ("${SAFE_CODEX_ARGS}" with --safe)
   AGENT_BUS_CLAUDE_BIN      default: claude
-  AGENT_BUS_CLAUDE_ARGS     default: empty, e.g. "--model opus"
+  AGENT_BUS_CLAUDE_ARGS     extra Claude flags, e.g. "--model opus" (${BYPASS_CLAUDE_ARGS} is added unless --safe)
   AGENT_BUS_CODEX_TRUST=0   do not mark worker worktrees as trusted in Codex
   AGENT_BUS_ENTER_DELAY_MS  default: 700, pause before Enter when typing into a pane
 

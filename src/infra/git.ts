@@ -62,6 +62,12 @@ export function resetTo(dir: string, commit: string): void {
   must("git", ["reset", "--hard", commit], { cwd: dir });
 }
 
+/** Throw away every change in a worktree, untracked files included, and move it to `commit`. */
+export function discardChanges(dir: string, commit: string): void {
+  must("git", ["reset", "--hard", commit], { cwd: dir });
+  must("git", ["clean", "-fd"], { cwd: dir });
+}
+
 /** Mark untracked files as intent-to-add so that `git diff` shows them. */
 function intentToAddUntracked(dir: string): void {
   const out = must("git", ["ls-files", "--others", "--exclude-standard", "-z"], { cwd: dir });

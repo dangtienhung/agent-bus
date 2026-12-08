@@ -216,6 +216,11 @@ export function markTaskNoticesRead(db: Database.Database, to: string, taskId: n
   ).run(to, taskId);
 }
 
+/** Whether a message of `kind` about `taskId` was ever sent to `to` (used to report an event once). */
+export function hasMessage(db: Database.Database, m: { to: string; kind: string; taskId: number }): boolean {
+  return !!db.prepare("SELECT 1 FROM messages WHERE to_agent = ? AND kind = ? AND task_id = ? LIMIT 1").get(m.to, m.kind, m.taskId);
+}
+
 export function countUnread(db: Database.Database, to: string, opts: { excludeKinds?: string[] } = {}): number {
   const ex = opts.excludeKinds ?? [];
   const filter = ex.length ? ` AND kind NOT IN (${ex.map(() => "?").join(",")})` : "";
