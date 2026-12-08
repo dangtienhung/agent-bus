@@ -18,6 +18,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `worker-codex` Claude Code skill (`skills/worker-codex`): the full delegate-review-merge workflow, so the lead hands code changes to Codex instead of writing them. The lead prompt now says code changes go to workers and asks the lead to say why when it does a request itself.
 - `npm run demo`: builds agent-bus, creates a sample repo and opens a session on it, to try the tool with real agents.
 - **Workers get task updates mid-turn.** `amend_task`, `cancel_task` and lead messages are typed into a busy worker's pane at once; Codex injects them into the turn it is running instead of the worker finishing the old version first. `AGENT_BUS_CODEX_STEER=0` restores the old behaviour.
 - **Conflicts are found before approval.** `get_task_diff` reports whether the task still merges cleanly into the main branch (`git merge-tree`, git ≥ 2.38). `request_changes` with `update_base: true` moves the worker's changes onto the latest main branch and leaves conflict markers for the worker to resolve. `approve_task` refuses, without committing, when the merge would conflict.

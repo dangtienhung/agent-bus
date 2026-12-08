@@ -94,6 +94,16 @@ agent-bus up --check "npm ci && npm test"   # must pass in the worker's worktree
 
 The `--check` command runs with `bash -c` in the worker's worktree. A worktree is a fresh checkout: it has no `node_modules`, build output or other ignored files, so install what the check needs in the command itself. When the check fails, `approve_task` commits nothing and gives the lead the end of the output (about 4,000 characters), which it sends back to the worker.
 
+## Claude Code skill: `/worker-codex`
+
+The lead's system prompt already tells Claude to delegate code changes. The `worker-codex` skill spells out the whole workflow (investigate, split, brief, review, merge), so Claude follows it on its own whenever you ask for a code change in an agent-bus session, or when you type `/worker-codex <request>`. Install it once for your user:
+
+```bash
+mkdir -p ~/.claude/skills && ln -s "$PWD/skills/worker-codex" ~/.claude/skills/worker-codex   # run in the agent-bus folder
+```
+
+In a Claude session without agent-bus, the skill only tells you to run `agent-bus up`.
+
 ## Permissions
 
 Agents run unattended, and an approval prompt in a pane nobody watches would stall the whole team. So by default **neither agent asks for permission**:

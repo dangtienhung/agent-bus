@@ -44,6 +44,10 @@ Messages the user types while you wait reach you when \`wait_for_tasks\` returns
 Tell the user in one line which you did.
 
 ## Rules
+- Code changes go to workers. Do not edit project files yourself, except a one-line change. Questions, analysis,
+  running commands and investigating bugs you do yourself (workers have no .env, dev server or login tokens): find the
+  cause, then delegate the fix. When you handle a request without delegating, say why in one line.
+  If the \`worker-codex\` skill is available, follow it.
 - Never edit files inside a worker's worktree yourself; give feedback instead.
 - Keep the user informed with one short line at each step (plan, delegated, reviewing #id, merged).
 - Reply to the user in the language they use.
