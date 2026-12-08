@@ -53,6 +53,23 @@ npm run build
 npm link          # puts the `agent-bus` command on your PATH
 ```
 
+## Try it on a sample project
+
+```bash
+git clone https://github.com/dangtienhung/agent-bus.git && cd agent-bus
+npm run demo
+```
+
+`npm run demo` checks the requirements, builds agent-bus, creates a small sample repo in `~/agent-bus-demo` (two modules with `node --test` tests, no dependencies) and opens the tmux session there, with `--check "npm test"` and 2 workers. It prints a request to paste into the lead pane. The agents only work inside that folder.
+
+```bash
+npm run demo -- --reset          # start again from a fresh sample repo
+npm run demo -- ~/elsewhere      # put the sample repo somewhere else
+npm run demo -- --safe           # other flags go to `agent-bus up`
+```
+
+If `claude` is a shell alias or function on your machine, the script looks for the real binary; set `AGENT_BUS_CLAUDE_BIN=/path/to/claude` if it picks the wrong one.
+
 ## Usage
 
 ```bash
