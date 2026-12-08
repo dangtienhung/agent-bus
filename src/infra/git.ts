@@ -120,6 +120,62 @@ export function treeDiff(dir: string, from: string, to: string, maxChars: number
   return { stat, files, diff: truncated ? full.slice(0, maxChars) : full, totalChars: full.length, truncated };
 }
 
+export function revParse(cwd: string, rev: string): string {
+  return must("git", ["rev-parse", "--verify", `${rev}^{commit}`], { cwd }).trim();
+}
+
+export interface MergePreview {
+  clean: boolean;
+  /** Paths that would conflict. */
+  conflicts: string[];
+  /** The merged tree; conflicting files contain conflict markers. */
+  tree: string;
+  /** The throwaway commit wrapping the snapshot (named in conflict markers). */
+  commit: string;
+}
+
+/**
+ * Three-way merge of `tree` (changes made on top of commit `base`) into commit `target`, computed in
+ * the object store only: no worktree, index or ref changes. Returns null when git is too old for
+ * `merge-tree --write-tree` (git < 2.38).
+ */
+export function mergePreview(dir: string, base: string, target: string, tree: string): MergePreview | null {
+  // merge-tree takes commits: wrap the snapshot in a throwaway (unreachable) commit on top of base.
+  const commit = must("git", [...identityArgs(dir), "commit-tree", tree, "-p", base, "-m", "agent-bus snapshot"], { cwd: dir }).trim();
+  const r = run("git", ["merge-tree", "--write-tree", "--name-only", "--no-messages", target, commit], { cwd: dir });
+  if (r.code !== 0 && r.code !== 1) return null;
+  const [merged = "", ...rest] = r.stdout.split("\n");
+  return { clean: r.code === 0, conflicts: rest.filter(Boolean), tree: merged.trim(), commit };
+}
+
+/**
+ * Move a worktree's uncommitted changes onto commit `target`: snapshot them, merge them into
+ * `target`, hard-reset the worktree (and its branch) to `target`, and write the merged files back as
+ * uncommitted changes. Conflicting files keep conflict markers for the worker to resolve.
+ * `base` must be the commit the changes were made on. Returns the conflicting paths.
+ */
+export function moveChangesOnto(dir: string, base: string, target: string, targetLabel = target): string[] {
+  target = revParse(dir, target);
+  const snapshot = snapshotTree(dir);
+  const m = mergePreview(dir, base, target, snapshot);
+  if (!m) throw new Error("Moving changes needs git 2.38 or later (git merge-tree --write-tree).");
+  must("git", ["reset", "-q", "--hard", target], { cwd: dir });
+  // Index and files become the merged tree (untracked files in the way are overwritten: they are in it)...
+  must("git", ["read-tree", "-u", "--reset", m.tree], { cwd: dir });
+  // ...then the index goes back to HEAD, so the work shows as uncommitted changes again.
+  must("git", ["reset", "-q"], { cwd: dir });
+  // Markers name the merged commits by hash; name them so the worker knows which side is which.
+  const label = new RegExp(`^(<<<<<<<|>>>>>>>) (${target}|${m.commit})`, "gm");
+  for (const rel of m.conflicts) {
+    const file = path.join(dir, rel);
+    if (!fs.existsSync(file) || !fs.statSync(file).isFile()) continue;
+    const before = fs.readFileSync(file, "utf8");
+    const after = before.replace(label, (_, mark: string, rev: string) => `${mark} ${rev === target ? targetLabel : "your changes"}`);
+    if (after !== before) fs.writeFileSync(file, after);
+  }
+  return m.conflicts;
+}
+
 /** Fallback identity for repos (e.g. CI) that have no user.email configured. */
 function identityArgs(cwd: string): string[] {
   const email = run("git", ["config", "user.email"], { cwd });

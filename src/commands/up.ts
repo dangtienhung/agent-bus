@@ -23,6 +23,8 @@ const CLI_ENTRY = fileURLToPath(new URL("../cli.js", import.meta.url));
  */
 export const BYPASS_CODEX_ARGS = "--dangerously-bypass-approvals-and-sandbox";
 export const SAFE_CODEX_ARGS = "-s workspace-write -a never";
+/** How long `approve_task` lets the check command run. */
+export const DEFAULT_CHECK_TIMEOUT_SEC = 600;
 export const BYPASS_CLAUDE_ARGS = "--dangerously-skip-permissions";
 
 export function isSafeMode(args: string[]): boolean {
@@ -73,6 +75,11 @@ export function up(args: string[]): void {
   const maxWorkers = intOpt(args, "--max-workers", 3);
   const maxRounds = intOpt(args, "--max-rounds", 3);
   const safe = isSafeMode(args);
+  const checkCmd = (opt(args, "--check") ?? process.env.AGENT_BUS_CHECK_CMD ?? "").trim();
+  const checkTimeoutSec = Number(process.env.AGENT_BUS_CHECK_TIMEOUT_SEC ?? DEFAULT_CHECK_TIMEOUT_SEC);
+  if (!Number.isInteger(checkTimeoutSec) || checkTimeoutSec <= 0) {
+    throw new Error("AGENT_BUS_CHECK_TIMEOUT_SEC must be a positive integer (seconds).");
+  }
   const meta: Record<string, string> = {
     root,
     main_branch: branch,
@@ -87,11 +94,13 @@ export function up(args: string[]): void {
     path_env: process.env.PATH ?? "",
     session,
     permission_mode: safe ? "safe" : "bypass",
+    check_cmd: checkCmd,
+    check_timeout_sec: String(checkTimeoutSec),
   };
   for (const [k, v] of Object.entries(meta)) setMeta(db, k, v);
 
   // Everything Claude needs is passed through CLI flags; the user's own config files are never touched.
-  fs.writeFileSync(p.leadPrompt, leadPrompt({ maxWorkers, maxRounds, mainBranch: branch }));
+  fs.writeFileSync(p.leadPrompt, leadPrompt({ maxWorkers, maxRounds, mainBranch: branch, checkCmd }));
   writeJson(p.mcpConfig, {
     mcpServers: {
       "agent-bus": { type: "stdio", command: node, args: [CLI_ENTRY, "mcp"], env: { AGENT_NAME: "lead", AGENT_BUS_DIR: dir } },

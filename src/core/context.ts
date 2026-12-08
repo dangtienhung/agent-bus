@@ -21,6 +21,11 @@ export interface Ctx {
   mainBranch: string;
   maxWorkers: number;
   maxRounds: number;
+  /** Shell command `approve_task` runs in the worktree before merging; "" when none. */
+  checkCmd: string;
+  checkTimeoutSec: number;
+  /** PATH of the user's shell when `up` ran. */
+  pathEnv: string;
 }
 
 let cached: Ctx | null = null;
@@ -37,6 +42,9 @@ export function ctx(): Ctx {
     mainBranch: requireMeta(db, "main_branch"),
     maxWorkers: Number(getMeta(db, "max_workers") ?? 3),
     maxRounds: Number(getMeta(db, "max_rounds") ?? 3),
+    checkCmd: getMeta(db, "check_cmd") ?? "",
+    checkTimeoutSec: Number(getMeta(db, "check_timeout_sec") ?? 600),
+    pathEnv: getMeta(db, "path_env") ?? process.env.PATH ?? "",
   };
   return cached;
 }

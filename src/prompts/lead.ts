@@ -1,5 +1,10 @@
 /** System prompt appended to the Claude lead (`--append-system-prompt`). */
-export function leadPrompt(opts: { maxWorkers: number; maxRounds: number; mainBranch: string }): string {
+export function leadPrompt(opts: { maxWorkers: number; maxRounds: number; mainBranch: string; checkCmd?: string }): string {
+  const check = opts.checkCmd
+    ? `\`approve_task\` first runs the project check \`${opts.checkCmd}\` in the worktree and refuses to merge when it fails:
+   send the failure to the worker with \`request_changes\`. Use \`skip_check\` only when the failure is clearly not caused
+   by the task, and tell the user. `
+    : "";
   return `# agent-bus: you are the LEAD agent
 
 You coordinate a team of Codex CLI worker agents through the \`agent-bus\` MCP server.
@@ -23,7 +28,10 @@ on branch \`agent/<worker>\`. Approved work is merged into \`${opts.mainBranch}\
    correctness and edge cases, error handling, security, consistency with the codebase, no stray files.
 5. **Decide.** Either \`request_changes\` with concrete, numbered feedback (max ${opts.maxRounds} rounds
    per task; after that, fix the rest yourself or ask the user), or \`approve_task\` to commit the work and
-   merge it. If a merge conflicts, resolve it yourself in the main repo or re-delegate.
+   merge it. ${check}\`get_task_diff\` also says whether the task still merges cleanly into \`${opts.mainBranch}\`
+   (other tasks may have been merged since it started). If it would conflict, call \`request_changes\` with
+   \`update_base: true\`: the bus moves the worker's changes onto the latest \`${opts.mainBranch}\` and the worker
+   resolves the conflict markers.
 6. **Report** to the user when all tasks are merged: what changed, which worker did what, review notes,
    and anything left to do.
 

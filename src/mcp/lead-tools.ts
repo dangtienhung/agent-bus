@@ -27,8 +27,18 @@ import {
   reusable,
   stopWorker,
 } from "../core/workers.js";
-import { commitAll, currentBranch, mergeBranch, objectExists, snapshotTree, treeDiff } from "../infra/git.js";
-import { sleep } from "../infra/shell.js";
+import {
+  commitAll,
+  currentBranch,
+  mergeBranch,
+  mergePreview,
+  moveChangesOnto,
+  objectExists,
+  revParse,
+  snapshotTree,
+  treeDiff,
+} from "../infra/git.js";
+import { runShell, sleep } from "../infra/shell.js";
 import { fail, fmtMessages, fmtTask, requireTask, safe, text } from "./result.js";
 
 const POLL_MS = 2500;
@@ -41,7 +51,37 @@ export const WAIT_TIMEOUT_SEC = 110;
 /** Patches up to this size (~3k tokens) come inline; larger ones only as a file list, to save the lead's context. */
 export const INLINE_DIFF_CHARS = 12000;
 
+/** How much of a failed check's output goes back to the lead (the end, where the errors usually are). */
+export const CHECK_OUTPUT_CHARS = 4000;
+
 type DiffScope = "auto" | "full" | "since_review";
+
+interface MergeCheck {
+  /** One line for the lead. */
+  line: string;
+  conflicts: string[];
+}
+
+/**
+ * Would the task's changes (snapshot `tree`) still merge into the main branch? Other tasks may have
+ * been merged since this one started.
+ */
+function checkMerge(t: Task, worktree: string, tree: string): MergeCheck {
+  const c = ctx();
+  const main = revParse(c.root, `refs/heads/${c.mainBranch}`);
+  if (main === t.base_commit) return { line: `Merge check: ${c.mainBranch} has not moved since the task started.`, conflicts: [] };
+  const m = mergePreview(worktree, t.base_commit, main, tree);
+  if (!m) return { line: "Merge check: unavailable (needs git 2.38 or later).", conflicts: [] };
+  if (m.clean) {
+    return { line: `Merge check: ${c.mainBranch} moved since the task started; the change still merges cleanly.`, conflicts: [] };
+  }
+  return {
+    line:
+      `⚠ Merge check: ${c.mainBranch} moved since the task started and the change would CONFLICT in: ${m.conflicts.join(", ")}. ` +
+      `approve_task would fail: call request_changes with update_base: true so the worker resolves it on top of ${c.mainBranch}.`,
+    conflicts: m.conflicts,
+  };
+}
 
 export function registerLeadTools(server: McpServer) {
   server.registerTool(
@@ -214,12 +254,15 @@ export function registerLeadTools(server: McpServer) {
         from = t.review_tree!;
         label = `your last review (round ${t.review_round}) → current worktree. Use scope 'full' for the whole change`;
       }
-      const d = treeDiff(w.worktree, from, snapshotTree(w.worktree), max_chars, files);
+      const tree = snapshotTree(w.worktree);
+      const d = treeDiff(w.worktree, from, tree, max_chars, files);
+      const merge = checkMerge(t, w.worktree, tree);
 
       const head =
         `Task #${t.id} "${t.title}": worker ${t.worker}, status ${t.status}, round ${t.review_round}\n` +
         `Worktree (read files / run tests here): ${w.worktree}\n` +
-        `Comparing: ${label}\n\n` +
+        `Comparing: ${label}\n` +
+        `${merge.line}\n\n` +
         `Worker summary:\n${t.summary ?? "(none)"}\n\n` +
         `Changed files (${d.files.length}):\n${d.stat || "(no changes)\n"}`;
 
@@ -237,10 +280,17 @@ export function registerLeadTools(server: McpServer) {
   server.registerTool(
     "request_changes",
     {
-      description: "Send review feedback to the worker and ask it to fix the task. Be concrete and numbered.",
-      inputSchema: { task_id: z.number().int(), feedback: z.string().min(10) },
+      description:
+        "Send review feedback to the worker and ask it to fix the task. Be concrete and numbered. With update_base, the " +
+        "bus first moves the worker's changes onto the latest main branch (when get_task_diff reports a conflict); " +
+        "conflicting files get conflict markers and the worker is told to resolve them.",
+      inputSchema: {
+        task_id: z.number().int(),
+        feedback: z.string().min(10),
+        update_base: z.boolean().default(false).describe("Move the worker's changes onto the latest main branch first"),
+      },
     },
-    safe(async ({ task_id, feedback }: { task_id: number; feedback: string }) => {
+    safe(async ({ task_id, feedback, update_base }: { task_id: number; feedback: string; update_base: boolean }) => {
       const c = ctx();
       const t = requireTask(task_id);
       if (!["done", "blocked"].includes(t.status)) return fail(`Task #${t.id} is ${t.status}; changes can only be requested on a done or blocked task.`);
@@ -249,31 +299,52 @@ export function registerLeadTools(server: McpServer) {
       }
       // Remember what the lead has reviewed, so the next get_task_diff can show only what changed since.
       const w = getAgent(c.db, t.worker);
-      const reviewTree = w?.worktree ? snapshotTree(w.worktree) : null;
+      let reviewTree = w?.worktree ? snapshotTree(w.worktree) : null;
+      let base = t.base_commit;
+      let moved = "";
+      if (update_base) {
+        if (!w?.worktree) return fail(`Worker ${t.worker} has no worktree.`);
+        const main = revParse(c.root, `refs/heads/${c.mainBranch}`);
+        if (main === t.base_commit) return fail(`${c.mainBranch} has not moved since task #${t.id} started: nothing to update. Drop update_base.`);
+        const conflicts = moveChangesOnto(w.worktree, t.base_commit, main, c.mainBranch);
+        base = main;
+        // The old review snapshot was taken on the old base; diffing from it would show other tasks' work.
+        reviewTree = null;
+        const files = conflicts.length ? ` Resolve the conflict markers (<<<<<<< ======= >>>>>>>) in: ${conflicts.join(", ")}.` : "";
+        feedback = `${c.mainBranch} moved on: the bus moved your changes onto it (${main.slice(0, 10)}).${files}\n\n${feedback}`;
+        moved = ` Moved its changes onto ${c.mainBranch} ${main.slice(0, 10)}${conflicts.length ? `; conflicts to resolve in: ${conflicts.join(", ")}` : ", no conflicts"}.`;
+      }
       updateTask(c.db, t.id, {
         status: "changes_requested",
         feedback,
         review_round: t.review_round + 1,
         stall_nudges: 0,
         review_tree: reviewTree,
+        base_commit: base,
       });
       postMessage(c.db, { from: LEAD, to: t.worker, kind: "changes_requested", taskId: t.id, body: feedback });
       const sent = await deliver(t.worker);
-      return text(`Sent round ${t.review_round + 1} feedback to ${t.worker}${sent ? "" : " (worker is busy; it will get it when its turn ends)"}.`);
+      return text(
+        `Sent round ${t.review_round + 1} feedback to ${t.worker}${sent ? "" : " (worker is busy; it will get it when its turn ends)"}.${moved}`,
+      );
     }),
   );
 
   server.registerTool(
     "approve_task",
     {
-      description: "Approve a finished task: commit the worker's changes on its branch and (by default) merge into the main branch.",
+      description:
+        "Approve a finished task: run the project check (if configured), commit the worker's changes on its branch and " +
+        "(by default) merge into the main branch. Refuses when the check fails or the merge would conflict.",
       inputSchema: {
         task_id: z.number().int(),
         merge: z.boolean().default(true),
         commit_message: z.string().optional(),
+        skip_check: z.boolean().default(false).describe("Do not run the project check (only when its failure is not caused by this task)"),
       },
     },
-    safe(({ task_id, merge, commit_message }: { task_id: number; merge: boolean; commit_message?: string }) => {
+    safe(async (a: { task_id: number; merge: boolean; commit_message?: string; skip_check: boolean }, call) => {
+      const { task_id, merge, commit_message, skip_check } = a;
       const c = ctx();
       const t = requireTask(task_id);
       if (t.status !== "done") return fail(`Task #${t.id} is ${t.status}; only a done task can be approved.`);
@@ -287,8 +358,35 @@ export function registerLeadTools(server: McpServer) {
         }
       }
       const w = getAgent(c.db, t.worker)!;
+      if (merge) {
+        // Find a conflict before committing, while the worker can still fix it (request_changes + update_base).
+        const m = checkMerge(t, w.worktree!, snapshotTree(w.worktree!));
+        if (m.conflicts.length) return fail(`Not merged: nothing was committed.\n${m.line}`);
+      }
+      let checked = "";
+      if (c.checkCmd && !skip_check) {
+        const r = await runShell(c.checkCmd, {
+          cwd: w.worktree!,
+          env: { PATH: c.pathEnv },
+          timeoutMs: c.checkTimeoutSec * 1000,
+          signal: call.signal,
+          keepChars: CHECK_OUTPUT_CHARS,
+        });
+        if (r.cancelled) return fail("approve_task was cancelled while the check was running. Nothing was committed.");
+        if (!r.ok) {
+          const why = r.timedOut ? `did not finish within ${c.checkTimeoutSec} s` : `failed (exit code ${r.code})`;
+          return fail(
+            `Not approved: the check \`${c.checkCmd}\` ${why} in ${w.worktree}. Nothing was committed.\n` +
+              `Last output:\n${r.output.trim() || "(none)"}\n\n` +
+              `Send the failure to the worker with request_changes. Use skip_check only if the failure is not caused by this task.`,
+          );
+        }
+        checked = ` Check \`${c.checkCmd}\` passed.`;
+      } else if (c.checkCmd) {
+        checked = ` Check skipped.`;
+      }
       const committed = commitAll(w.worktree!, commit_message ?? `${t.title}\n\nagent-bus task #${t.id} by ${t.worker}`);
-      let note = committed ? `Committed on ${w.branch}.` : `Nothing to commit.`;
+      let note = (committed ? `Committed on ${w.branch}.` : `Nothing to commit.`) + checked;
       let status: Task["status"] = "approved";
       if (merge && committed) {
         const m = mergeBranch(c.root, w.branch!, `Merge ${w.branch}: task #${t.id} ${t.title}`);

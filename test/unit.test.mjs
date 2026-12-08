@@ -9,8 +9,8 @@ import Database from "better-sqlite3";
 import { openDb } from "../dist/core/db.js";
 import { summarize } from "../dist/core/delivery.js";
 import { intOpt, opt } from "../dist/commands/args.js";
-import { snapshotTree, treeDiff } from "../dist/infra/git.js";
-import { shq, sleep, tomlStr } from "../dist/infra/shell.js";
+import { mergePreview, moveChangesOnto, snapshotTree, treeDiff } from "../dist/infra/git.js";
+import { runShell, shq, sleep, tomlStr } from "../dist/infra/shell.js";
 
 const msg = (kind, extra = {}) => ({ id: 1, from_agent: "codex-1", to_agent: "lead", kind, task_id: 7, body: "", ...extra });
 
@@ -127,4 +127,73 @@ test("snapshotTree + treeDiff: new files, literal paths, incremental diffs, inde
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("mergePreview + moveChangesOnto: conflicts are found before merging, then left as markers", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bus-merge-"));
+  const repo = path.join(dir, "repo");
+  const wt = path.join(dir, "wt");
+  fs.mkdirSync(repo);
+  const git = (cwd, ...a) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd, encoding: "utf8" });
+  try {
+    git(repo, "init", "-q", "-b", "main");
+    fs.writeFileSync(path.join(repo, "a.txt"), "one\ntwo\nthree\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "base");
+    const base = git(repo, "rev-parse", "HEAD").trim();
+    git(repo, "worktree", "add", "-q", "-b", "agent/w", wt, base);
+
+    // Another task lands on main and changes line 1.
+    fs.writeFileSync(path.join(repo, "a.txt"), "ONE (main)\ntwo\nthree\n");
+    git(repo, "commit", "-q", "-am", "main moves");
+    const main = git(repo, "rev-parse", "HEAD").trim();
+
+    // The worker changes line 3 only: merges cleanly.
+    fs.writeFileSync(path.join(wt, "a.txt"), "one\ntwo\nTHREE (worker)\n");
+    fs.writeFileSync(path.join(wt, "new.txt"), "new\n");
+    let m = mergePreview(wt, base, main, snapshotTree(wt));
+    assert.deepEqual([m.clean, m.conflicts], [true, []]);
+
+    // Now it changes line 1 too: conflict, and nothing in the worktree or main moved.
+    fs.writeFileSync(path.join(wt, "a.txt"), "one (worker)\ntwo\nTHREE (worker)\n");
+    m = mergePreview(wt, base, main, snapshotTree(wt));
+    assert.deepEqual([m.clean, m.conflicts], [false, ["a.txt"]]);
+    assert.equal(git(wt, "rev-parse", "HEAD").trim(), base);
+    assert.equal(git(repo, "rev-parse", "HEAD").trim(), main);
+
+    const conflicts = moveChangesOnto(wt, base, main, "main");
+    assert.deepEqual(conflicts, ["a.txt"]);
+    assert.equal(git(wt, "rev-parse", "HEAD").trim(), main, "the worktree now sits on main");
+    const a = fs.readFileSync(path.join(wt, "a.txt"), "utf8");
+    assert.match(a, /^<<<<<<< main\nONE \(main\)\n=======\none \(worker\)\n>>>>>>> your changes\n/);
+    assert.match(a, /THREE \(worker\)/, "the non-conflicting part is merged");
+    assert.equal(fs.readFileSync(path.join(wt, "new.txt"), "utf8"), "new\n", "new files are kept");
+    assert.equal(git(wt, "diff", "--cached", "--name-only"), "", "the work is left uncommitted and unstaged");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runShell: exit code, output tail, timeout, abort", async () => {
+  const cwd = os.tmpdir();
+  let r = await runShell("echo hello; echo oops >&2", { cwd, timeoutMs: 5000 });
+  assert.equal(r.ok, true);
+  assert.match(r.output, /hello/);
+  assert.match(r.output, /oops/);
+
+  r = await runShell("seq 1 5000; exit 3", { cwd, timeoutMs: 5000, keepChars: 100 });
+  assert.deepEqual([r.ok, r.code], [false, 3]);
+  assert.ok(r.output.length <= 100 && r.output.trim().endsWith("5000"), "keeps the end of the output");
+
+  let t0 = Date.now();
+  r = await runShell("sleep 30", { cwd, timeoutMs: 200 });
+  assert.deepEqual([r.ok, r.timedOut], [false, true]);
+  assert.ok(Date.now() - t0 < 5000);
+
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 100);
+  t0 = Date.now();
+  r = await runShell("sleep 30", { cwd, timeoutMs: 60000, signal: ac.signal });
+  assert.deepEqual([r.ok, r.cancelled], [false, true]);
+  assert.ok(Date.now() - t0 < 5000);
 });

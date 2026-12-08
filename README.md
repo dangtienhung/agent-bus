@@ -25,7 +25,9 @@
 3. Codex calls `get_task`, does the work, then `report_done` (or `report_blocked` to ask the lead a question).
 4. The bus notifies Claude. Claude calls `get_task_diff`, reads files and runs tests in the worktree, then either:
    - `request_changes`: the feedback is typed into the Codex pane; Codex fixes it and reports again (3 rounds max by default), or
-   - `approve_task`: the changes are committed on the worker branch and merged with `git merge --no-ff` into the branch you are on.
+   - `approve_task`: your project check runs (if you set one with `--check`), then the changes are committed on the worker branch and merged with `git merge --no-ff` into the branch you are on.
+
+   `get_task_diff` also says whether the task still merges cleanly, since other tasks may have been merged in the meantime. If it would conflict, Claude calls `request_changes` with `update_base: true`: the bus moves the worker's changes onto the latest branch, and the worker resolves the conflict markers before anything is committed.
 5. Claude sums up for you.
 
 **Changed your mind while a worker is busy?** Just type the addition into the lead pane. The lead sees it within about two minutes (when its current `wait_for_tasks` returns) and either amends the running task (`amend_task`: the worker cannot report done before reading the update), folds it into its review feedback, or cancels and re-delegates the task.
@@ -35,7 +37,7 @@ Agents share structured data (tasks, feedback, messages) through one MCP server 
 ## Requirements
 
 - macOS or Linux (Windows: use **WSL**)
-- Node.js ≥ 22, `git`, `tmux` (`brew install tmux` / `apt install tmux`)
+- Node.js ≥ 22, `git` (≥ 2.38 for the conflict check), `tmux` (`brew install tmux` / `apt install tmux`)
 - [Claude Code](https://docs.anthropic.com/en/docs/claude-code) CLI (`claude`), signed in
 - [Codex CLI](https://github.com/openai/codex) (`npm i -g @openai/codex`), signed in with `codex login`. Tested with Codex 0.174.
 
@@ -70,7 +72,10 @@ agent-bus down                       # close the tmux session, keep worktrees
 agent-bus down --remove-worktrees    # close and clean up worktrees and merged branches
 agent-bus up --max-workers 2 --max-rounds 2
 agent-bus up --safe                  # keep permission prompts and the Codex sandbox
+agent-bus up --check "npm ci && npm test"   # must pass in the worker's worktree before a merge
 ```
+
+The `--check` command runs with `bash -c` in the worker's worktree. A worktree is a fresh checkout: it has no `node_modules`, build output or other ignored files, so install what the check needs in the command itself. When the check fails, `approve_task` commits nothing and gives the lead the end of the output (about 4,000 characters), which it sends back to the worker.
 
 ## Permissions
 
@@ -101,6 +106,8 @@ Environment variables read by `agent-bus up`:
 | `AGENT_BUS_CODEX_BIN` / `AGENT_BUS_CLAUDE_BIN` | `codex` / `claude` | |
 | `AGENT_BUS_CODEX_TRUST` | `1` | Mark worker worktrees as trusted so Codex does not prompt at startup |
 | `AGENT_BUS_ENTER_DELAY_MS` | `700` | Pause before Enter when typing into a pane. Raise it if a TUI swallows the Enter |
+| `AGENT_BUS_CHECK_CMD` | (none) | Same as `up --check`: shell command that must pass before `approve_task` merges |
+| `AGENT_BUS_CHECK_TIMEOUT_SEC` | `600` | The check is killed (and the approval refused) after this many seconds |
 
 agent-bus **never edits your config files**. Everything is passed as launch flags:
 
@@ -121,7 +128,8 @@ The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in
 - If you are typing into a worker pane at the moment the bus types a notice, the two texts get mixed. Type into the lead pane, not into workers.
 - `-c notify=...` overrides the `notify` in your `~/.codex/config.toml`, **only for worker sessions**.
 - With `--safe`, workers have no network (`workspace-write` sandbox). Commands that need the network fail and Codex sees the error; they do not hang.
-- On a merge conflict the bus runs `merge --abort` and tells the lead, who resolves it or re-delegates. The lead refuses to merge while your main repo is on a different branch than the one `agent-bus up` started on.
+- Conflicts are detected before approval (needs git ≥ 2.38) and sent back to the worker. If a merge still fails (e.g. you committed to the branch in the meantime), the bus runs `merge --abort` and tells the lead. The lead refuses to merge while your main repo is on a different branch than the one `agent-bus up` started on.
+- The project check runs on the worker's changes on top of the commit the task started from, not on the merged result. When `get_task_diff` says the branch moved, the lead can have the worker update first (`update_base`).
 - If a worker dies mid-task, the lead is told once and can `cancel_task` (which discards that worker's uncommitted changes) and delegate again.
 - One task per worker at a time; 3 workers max by default.
 

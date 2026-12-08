@@ -96,7 +96,9 @@ try {
   sh("git", ["commit", "-qm", "init"]);
 
   step("agent-bus up");
-  const upOut = cli("up", "--no-attach", "--session", SESSION, "--max-workers", "2");
+  // Project check run by approve_task: fails while a file named CHECK_FAIL exists in the worktree.
+  const CHECK = 'test ! -e CHECK_FAIL || { echo "lint: CHECK_FAIL must not exist"; exit 1; }';
+  const upOut = cli("up", "--no-attach", "--session", SESSION, "--max-workers", "2", "--check", CHECK);
   assert.equal(upOut.status, 0, upOut.stderr);
   console.log(upOut.stdout.trim());
   assert.match(fs.readFileSync(path.join(repo, ".git/info/exclude"), "utf8"), /\.agent-bus\//);
@@ -111,6 +113,7 @@ try {
   assert.match(leadArgs, /--mcp-config/);
   assert.match(leadArgs, /you are the LEAD agent/);
   assert.match(leadArgs, /--dangerously-skip-permissions/);
+  assert.match(leadArgs, /first runs the project check/);
   assert.match(upOut.stdout, /without permission prompts/);
   assert.equal(db().meta.find((m) => m.key === "cli").value, CLI, "meta.cli must point at dist/cli.js");
   console.log(`  lead pane ${lead.pane_id}, claude got --mcp-config/--settings/--append-system-prompt ✓`);
@@ -179,6 +182,7 @@ try {
   assert.match(out, /app\.test\.js/);
   assert.match(out, /\+export const sub/);
   assert.match(out, /Comparing: task base/);
+  assert.match(out, /Merge check: main has not moved since the task started/);
   // The snapshot uses a temporary index: the worker's own index is untouched (new file still untracked).
   assert.match(sh("git", ["status", "--porcelain"], wt), /^\?\? app\.test\.js$/m);
   console.log("  diff includes app.js + new file app.test.js, worker index untouched ✓");
@@ -224,9 +228,18 @@ try {
   assert.match(out, /on elsewhere, not main/);
   sh("git", ["checkout", "-q", "main"]);
   console.log("  approve refuses to merge while the main repo is on another branch ✓");
+  fs.writeFileSync(path.join(wt, "CHECK_FAIL"), "x\n");
+  out = await callErr(L, "approve_task", { task_id: 1 });
+  assert.match(out, /Not approved: the check `.+` failed \(exit code 1\)/);
+  assert.match(out, /lint: CHECK_FAIL must not exist/);
+  assert.equal(db().tasks.find((t) => t.id === 1).status, "done");
+  assert.equal(sh("git", ["rev-list", "--count", "main..agent/codex-1"]).trim(), "0", "nothing was committed");
+  fs.rmSync(path.join(wt, "CHECK_FAIL"));
+  console.log("  approve refused while the project check fails, with the check's output ✓");
   out = await call(L, "approve_task", { task_id: 1 });
   console.log(" ", out);
   assert.match(out, /merged/);
+  assert.match(out, /Check `.+` passed/);
   assert.match(fs.readFileSync(path.join(repo, "app.js"), "utf8"), /a - b/);
   assert.ok(fs.existsSync(path.join(repo, "app.test.js")));
   console.log("  " + sh("git", ["log", "--oneline", "-3"]).trim().replace(/\n/g, "\n  "));
@@ -275,6 +288,28 @@ try {
   out = await callErr(L, "amend_task", { task_id: 2, note: "One more thing." });
   assert.match(out, /already done: put the change in request_changes/);
   console.log("  update kept with the task, worker could not report before reading it ✓");
+
+  step("main moves under task #2 → conflict reported before approval; update_base moves the work onto main");
+  fs.appendFileSync(path.join(wt, "app.js"), "export const mul = (a, b) => a * b;\n");
+  fs.appendFileSync(path.join(repo, "app.js"), "export const mod = (a, b) => a % b;\n");
+  sh("git", ["commit", "-qam", "user adds mod"]);
+  out = await call(L, "get_task_diff", { task_id: 2 });
+  assert.match(out, /Merge check: main moved since the task started and the change would CONFLICT in: app\.js/);
+  out = await callErr(L, "approve_task", { task_id: 2 });
+  assert.match(out, /Not merged: nothing was committed/);
+  out = await call(L, "request_changes", { task_id: 2, feedback: "Keep both mod and mul.", update_base: true });
+  assert.match(out, /Moved its changes onto main [0-9a-f]{10}; conflicts to resolve in: app\.js/);
+  assert.match(fs.readFileSync(path.join(wt, "app.js"), "utf8"), /<<<<<<< main\nexport const mod[^]*=======\nexport const mul[^]*>>>>>>> your changes/);
+  out = await call(W, "get_task");
+  assert.match(out, /Resolve the conflict markers \(<<<<<<< ======= >>>>>>>\) in: app\.js/);
+  fs.writeFileSync(path.join(wt, "app.js"), "export const add = (a, b) => a + b;\nexport const sub = (a, b) => a - b;\nexport const mod = (a, b) => a % b;\nexport const mul = (a, b) => a * b;\n");
+  await call(W, "report_done", { task_id: 2, summary: "Kept mod and mul" });
+  out = await call(L, "get_task_diff", { task_id: 2 });
+  assert.match(out, /Comparing: task base/, "the old review snapshot was on the old base");
+  assert.match(out, /Merge check: main has not moved/);
+  assert.match(out, /\+export const mul/);
+  assert.doesNotMatch(out, /\+export const mod/, "main's change is part of the new base, not of the task");
+  console.log("  conflict found before approval, work moved onto main, worker resolved it ✓");
 
   step("peek_worker + list_status + CLI status");
   out = await call(L, "peek_worker", { worker: "codex-1", lines: 20 });

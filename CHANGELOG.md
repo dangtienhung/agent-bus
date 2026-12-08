@@ -18,6 +18,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- **Conflicts are found before approval.** `get_task_diff` reports whether the task still merges cleanly into the main branch (`git merge-tree`, git ≥ 2.38). `request_changes` with `update_base: true` moves the worker's changes onto the latest main branch and leaves conflict markers for the worker to resolve. `approve_task` refuses, without committing, when the merge would conflict.
+- **Project check before merging.** `agent-bus up --check "<cmd>"` (or `AGENT_BUS_CHECK_CMD`) runs the command in the worker's worktree on `approve_task`; a failure refuses the approval and returns the end of the output. `skip_check` overrides it. Timeout: `AGENT_BUS_CHECK_TIMEOUT_SEC` (600 s).
 - `amend_task` lead tool: adds requirements to a running task. `get_task` shows the updates after the brief, and `report_done` is refused until the worker has read them. The lead prompt says when to amend, fold into review feedback, or cancel and re-delegate.
 - `cancel_task` lead tool: frees the worker, discards its uncommitted changes and tells it to stop.
 - The lead is told (once) when a worker exits or its pane disappears mid-task.
