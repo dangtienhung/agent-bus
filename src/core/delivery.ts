@@ -1,12 +1,12 @@
 import { ctx } from "./context.js";
-import { getAgent, markDelivered, setAgentStatus, undelivered, type Message } from "./db.js";
+import { getAgent, markDelivered, setAgentStatus, TASK_NOTICE_KINDS, undelivered, type Message } from "./db.js";
 
 export const LEAD = "lead";
 /** Sender name for messages the bus itself generates (reminders). */
 export const BUS = "agent-bus";
 
 /** Message kinds that a worker answers by calling `get_task` (everything else: `read_inbox`). */
-const TASK_KINDS = new Set(["task_assigned", "changes_requested", "reminder"]);
+const TASK_KINDS = new Set(TASK_NOTICE_KINDS);
 
 function describe(m: Message): string {
   const t = m.task_id ? ` task #${m.task_id}` : "";
@@ -27,6 +27,8 @@ function describe(m: Message): string {
       return `reminder about${t}`;
     case "task_cancelled":
       return `the lead cancelled${t}`;
+    case "task_amended":
+      return `the lead updated the requirements of${t}`;
     default:
       return `message from ${m.from_agent}${t}`;
   }

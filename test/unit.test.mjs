@@ -10,7 +10,7 @@ import { openDb } from "../dist/core/db.js";
 import { summarize } from "../dist/core/delivery.js";
 import { intOpt, opt } from "../dist/commands/args.js";
 import { snapshotTree, treeDiff } from "../dist/infra/git.js";
-import { shq, tomlStr } from "../dist/infra/shell.js";
+import { shq, sleep, tomlStr } from "../dist/infra/shell.js";
 
 const msg = (kind, extra = {}) => ({ id: 1, from_agent: "codex-1", to_agent: "lead", kind, task_id: 7, body: "", ...extra });
 
@@ -29,6 +29,23 @@ test("summarize: worker notices name the tool to call", () => {
     summarize([msg("task_assigned", { from_agent: "lead" }), msg("task_cancelled", { from_agent: "lead", task_id: 6 })], false),
     "[agent-bus] new task #7; the lead cancelled task #6. Call get_task and read_inbox now.",
   );
+});
+
+test("summarize: task updates send the worker back to get_task", () => {
+  assert.equal(
+    summarize([msg("task_amended", { from_agent: "lead" })], false),
+    "[agent-bus] the lead updated the requirements of task #7. Call get_task now.",
+  );
+});
+
+test("sleep returns early when its signal aborts", async () => {
+  const ac = new AbortController();
+  const t0 = Date.now();
+  setTimeout(() => ac.abort(), 50);
+  await sleep(10000, ac.signal);
+  assert.ok(Date.now() - t0 < 1000);
+  await sleep(10000, ac.signal); // already aborted: returns at once
+  assert.ok(Date.now() - t0 < 1000);
 });
 
 test("summarize: message bodies never reach the pane", () => {

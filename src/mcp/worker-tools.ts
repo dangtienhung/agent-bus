@@ -1,7 +1,15 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ctx } from "../core/context.js";
-import { countUnread, getAgent, markTaskNoticesRead, postMessage, updateTask, WORKING_TASK_STATUSES } from "../core/db.js";
+import {
+  countUnread,
+  getAgent,
+  markTaskNoticesRead,
+  postMessage,
+  taskMessages,
+  updateTask,
+  WORKING_TASK_STATUSES,
+} from "../core/db.js";
 import { LEAD, deliver } from "../core/delivery.js";
 import { WORKER_RULES } from "../prompts/worker.js";
 import { fail, requireTask, safe, text } from "./result.js";
@@ -21,6 +29,7 @@ export function registerWorkerTools(server: McpServer, me: string) {
       if (["assigned", "changes_requested", "blocked"].includes(t.status)) updateTask(c.db, t.id, { status: "in_progress" });
       markTaskNoticesRead(c.db, me, t.id);
       const unread = countUnread(c.db, me);
+      const updates = taskMessages(c.db, { to: me, kind: "task_amended", taskId: t.id });
       const parts = [
         `Task #${t.id}: ${t.title}`,
         `Worktree: ${a.worktree} (branch ${a.branch})`,
@@ -28,6 +37,10 @@ export function registerWorkerTools(server: McpServer, me: string) {
           ? `## Review feedback (round ${t.review_round}) — fix these, then call report_done again\n${t.feedback}`
           : null,
         `## Brief\n${t.brief}`,
+        updates.length
+          ? `## Updates from the lead (oldest first; they override the brief where they conflict)\n` +
+            updates.map((m, i) => `${i + 1}. ${m.body}`).join("\n")
+          : null,
         WORKER_RULES,
         unread ? `You also have ${unread} unread message(s): call read_inbox.` : null,
       ];
@@ -46,6 +59,15 @@ export function registerWorkerTools(server: McpServer, me: string) {
       const t = requireTask(task_id);
       if (t.worker !== me) return fail(`Task #${task_id} is not yours.`);
       if (!WORKING_TASK_STATUSES.includes(t.status)) return fail(`Task #${task_id} is ${t.status}.`);
+      // Requirements changed while the worker was busy: make it pick them up now, in the same turn,
+      // instead of letting the lead review (and maybe merge) work that misses them.
+      const pending = countUnread(c.db, me, { kind: "task_amended", taskId: t.id });
+      if (pending) {
+        return fail(
+          `Not reported: the lead added ${pending} update(s) to task #${t.id} while you were working. ` +
+            `Call get_task to read them, apply them, then call report_done again.`,
+        );
+      }
       updateTask(c.db, t.id, { status: "done", summary });
       postMessage(c.db, { from: me, to: LEAD, kind: "task_done", taskId: t.id, body: summary });
       await deliver(LEAD);

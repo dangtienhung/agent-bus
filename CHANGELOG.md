@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- `wait_for_tasks` defaults to a 110 s timeout (was 600 s), so what the user types while the lead waits reaches it within about two minutes.
 - **`get_task_diff` uses far fewer tokens on large changes.** It lists changed files with line counts and only includes the patch when it is small (≤ 12,000 characters); otherwise the lead asks for specific `files`. After `request_changes`, it shows only what changed since the lead's last review (`scope: "full"` for everything).
 - `get_task_diff` no longer modifies the worker's git index (it used `git add --intent-to-add`); it diffs snapshots built in a temporary index.
 - **Agents run without permission prompts by default:** Claude with `--dangerously-skip-permissions`, Codex with `--dangerously-bypass-approvals-and-sandbox`. Use `agent-bus up --safe` (or `AGENT_BUS_SAFE_MODE=1`) for the previous behaviour.
@@ -17,6 +18,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `amend_task` lead tool: adds requirements to a running task. `get_task` shows the updates after the brief, and `report_done` is refused until the worker has read them. The lead prompt says when to amend, fold into review feedback, or cancel and re-delegate.
 - `cancel_task` lead tool: frees the worker, discards its uncommitted changes and tells it to stop.
 - The lead is told (once) when a worker exits or its pane disappears mid-task.
 - Unit tests (`npm run test:unit`).
@@ -26,6 +28,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Cancelling a `wait_for_tasks` call (e.g. Esc) could make the server consume events later, so the lead never saw a finished task or a worker's question.
 - `approve_task` refuses to merge when the main repo is no longer on the branch `agent-bus up` started on.
 - `delegate_task` cleans up the new worktree, branch and task when the worker's pane cannot be opened.
 

@@ -32,6 +32,12 @@ import { sleep } from "../infra/shell.js";
 import { fail, fmtMessages, fmtTask, requireTask, safe, text } from "./result.js";
 
 const POLL_MS = 2500;
+/**
+ * Default wait. Claude Code only hands the lead what the user typed once the running tool call returns,
+ * so this bounds how long the user waits to be heard. Kept under 2 minutes, where Claude Code may move
+ * a long MCP call to the background. Each extra call costs a little (mostly cached context).
+ */
+export const WAIT_TIMEOUT_SEC = 110;
 /** Patches up to this size (~3k tokens) come inline; larger ones only as a file list, to save the lead's context. */
 export const INLINE_DIFF_CHARS = 12000;
 
@@ -109,16 +115,20 @@ export function registerLeadTools(server: McpServer) {
     {
       description:
         "Block until at least one task needs you (status done or blocked), a worker sends a message or stops, or the timeout passes. " +
-        "Returns immediately if something is already waiting. Call again after a timeout.",
+        "Returns immediately if something is already waiting. Call again after a timeout. The short default timeout lets " +
+        "you see messages the user typed while you were waiting: handle them before waiting again.",
       inputSchema: {
         task_ids: z.array(z.number().int()).optional().describe("Only watch these tasks (default: all active tasks)"),
-        timeout_sec: z.number().int().min(5).max(1500).default(600),
+        timeout_sec: z.number().int().min(5).max(1500).default(WAIT_TIMEOUT_SEC),
       },
     },
-    safe(async ({ task_ids, timeout_sec }: { task_ids?: number[]; timeout_sec: number }) => {
+    safe(async ({ task_ids, timeout_sec }: { task_ids?: number[]; timeout_sec: number }, call) => {
       const c = ctx();
       const deadline = Date.now() + timeout_sec * 1000;
       for (;;) {
+        // The lead cancelled this call (e.g. Esc): stop before readInbox marks messages read, or the
+        // events would be consumed by a result nobody receives.
+        if (call.signal?.aborted) return fail("wait_for_tasks was cancelled.");
         const tasks: Task[] = task_ids?.length
           ? task_ids.map((id) => getTask(c.db, id)).filter((t): t is Task => !!t)
           : listTasks(c.db, { statuses: OPEN_TASK_STATUSES });
@@ -166,7 +176,7 @@ export function registerLeadTools(server: McpServer) {
           lines.push(`\nStatus:\n${tasks.map(fmtTask).join("\n") || "(none)"}`);
           return text(lines.join("\n\n"));
         }
-        await sleep(POLL_MS);
+        await sleep(POLL_MS, call.signal);
       }
     }),
   );
@@ -294,6 +304,34 @@ export function registerLeadTools(server: McpServer) {
       updateTask(c.db, t.id, { status });
       setCurrentTask(c.db, t.worker, null);
       return text(`Task #${t.id} → ${status}. ${note}`);
+    }),
+  );
+
+  server.registerTool(
+    "amend_task",
+    {
+      description:
+        "Add or change requirements of a task the worker is still working on (e.g. the user added something). " +
+        "The note is kept with the task (get_task shows it after the brief) and the worker is told. The worker cannot " +
+        "report_done until it has read it. For a task that is already done, use request_changes instead.",
+      inputSchema: {
+        task_id: z.number().int(),
+        note: z.string().min(5).describe("Self-contained: what to add or change, and what it replaces"),
+      },
+    },
+    safe(async ({ task_id, note }: { task_id: number; note: string }) => {
+      const c = ctx();
+      const t = requireTask(task_id);
+      if (t.status === "done") return fail(`Task #${t.id} is already done: put the change in request_changes instead.`);
+      if (!WORKING_TASK_STATUSES.includes(t.status) && t.status !== "blocked") {
+        return fail(`Task #${t.id} is ${t.status}; only a task in progress can be amended.`);
+      }
+      if (t.status === "blocked") updateTask(c.db, t.id, { status: "in_progress", stall_nudges: 0 });
+      postMessage(c.db, { from: LEAD, to: t.worker, kind: "task_amended", taskId: t.id, body: note });
+      const sent = await deliver(t.worker);
+      return text(
+        `Task #${t.id} updated. ${t.worker} ${sent ? "was told now" : "is busy: it will be told when its turn ends, and cannot report done before reading the update"}.`,
+      );
     }),
   );
 

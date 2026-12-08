@@ -28,6 +28,8 @@
    - `approve_task`: the changes are committed on the worker branch and merged with `git merge --no-ff` into the branch you are on.
 5. Claude sums up for you.
 
+**Changed your mind while a worker is busy?** Just type the addition into the lead pane. The lead sees it within about two minutes (when its current `wait_for_tasks` returns) and either amends the running task (`amend_task`: the worker cannot report done before reading the update), folds it into its review feedback, or cancels and re-delegates the task.
+
 Agents share structured data (tasks, feedback, messages) through one MCP server backed by SQLite, and are woken up by a one-line `[agent-bus] ...` notice typed into their pane when they are idle. See [docs/architecture.md](docs/architecture.md) for the details.
 
 ## Requirements
@@ -111,7 +113,7 @@ The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in
 
 | Lead (Claude) | Worker (Codex) | Both |
 |---|---|---|
-| `delegate_task`, `wait_for_tasks`, `get_task_diff`, `request_changes`, `approve_task`, `cancel_task`, `peek_worker`, `stop_worker` | `get_task`, `report_done`, `report_blocked` | `send_message`, `read_inbox`, `list_status` |
+| `delegate_task`, `wait_for_tasks`, `get_task_diff`, `request_changes`, `approve_task`, `amend_task`, `cancel_task`, `peek_worker`, `stop_worker` | `get_task`, `report_done`, `report_blocked` | `send_message`, `read_inbox`, `list_status` |
 
 ## Limitations
 

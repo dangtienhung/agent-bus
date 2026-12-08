@@ -70,9 +70,13 @@ any open status ──cancel_task / stop_worker──► cancelled
 - The lead answering a blocked task with `send_message` (with `task_id`) moves it back to `in_progress`.
 - `cancel_task` frees the worker, discards its uncommitted changes (`git reset --hard <base> && git clean -fd`) so it can be reused, and tells it to stop. `stop_worker` cancels the worker's open task but keeps its changes.
 
+## Updating a running task
+
+`amend_task` stores the lead's note as a `task_amended` message for the worker. `get_task` lists every such note after the brief ("Updates from the lead"), and reading the task marks them read. `report_done` is refused while the worker has unread updates for that task, so a worker that was busy when the update arrived applies it in the same turn, before the lead reviews anything.
+
 ## Waiting for workers
 
-`wait_for_tasks` polls the database every 2.5 s. It is **edge-triggered**: it returns on a new event, that is an unread message for the lead (`task_done`, `task_blocked`, `worker_stopped`, chat), or when nothing is left in flight, or on timeout. A task that was already reported and is still waiting for review is listed under "Still waiting for you" but does not make the next call return at once, so the lead can review one task while it waits for the others.
+`wait_for_tasks` polls the database every 2.5 s. Its default timeout is 110 s: Claude Code only hands the lead what the user typed once the running tool call returns, so a short wait keeps the user from waiting long to be heard. When the call is cancelled (the MCP request's abort signal, e.g. Esc), the loop stops without reading the inbox, so no event is consumed by a result nobody receives. It is **edge-triggered**: it returns on a new event, that is an unread message for the lead (`task_done`, `task_blocked`, `worker_stopped`, chat), or when nothing is left in flight, or on timeout. A task that was already reported and is still waiting for review is listed under "Still waiting for you" but does not make the next call return at once, so the lead can review one task while it waits for the others.
 
 A worker that dies mid-task never reports. Its launch script runs `mark-stopped`, which posts a `worker_stopped` message once per task; `wait_for_tasks` does the same when it finds the worker's pane gone (e.g. the pane was killed). Tasks of dead workers no longer count as in flight.
 

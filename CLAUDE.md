@@ -43,7 +43,9 @@ REAL_CODEX=$(command -v codex) npm test   # also checks a real Codex accepts the
 
 **Task lifecycle** (`tasks.status`): `assigned` → `in_progress` (worker `get_task`) → `done` | `blocked` → `changes_requested` (lead, capped by `max_rounds`) → … → `approved` | `merged`; any open status → `cancelled` (`cancel_task`, `stop_worker`). Status groups live in `core/db.ts` (`OPEN_TASK_STATUSES`, `WORKING_TASK_STATUSES`). `send_message` from the lead with `task_id` unblocks a `blocked` task.
 
-**`wait_for_tasks` is edge-triggered**: it returns on an unread lead message, when no task of a live worker is in flight, or on timeout. "New" = unread, so readInbox inside it is what makes an event fire once. Dead workers become a one-time `worker_stopped` message (`reportWorkerStopped`, guarded by `hasMessage`). Do not reintroduce level-triggered checks (e.g. "any task is done"), which made the lead busy-loop.
+**`amend_task`** stores notes as `task_amended` messages; `get_task` shows them after the brief, and `report_done` refuses while any is unread for that task. Kinds that `get_task` consumes are `TASK_NOTICE_KINDS` in `core/db.ts` (also drives the worker's "call get_task" notice).
+
+**`wait_for_tasks` is edge-triggered**: it returns on an unread lead message, when no task of a live worker is in flight, or on timeout (default `WAIT_TIMEOUT_SEC` = 110 s, kept short because Claude Code only hands the lead the user's typed messages after the tool call returns). It honours the request's abort signal (`safe()` passes the SDK's `extra` as `call`) and must check it before `readInbox`. "New" = unread, so readInbox inside it is what makes an event fire once. Dead workers become a one-time `worker_stopped` message (`reportWorkerStopped`, guarded by `hasMessage`). Do not reintroduce level-triggered checks (e.g. "any task is done"), which made the lead busy-loop.
 
 **Permissions:** by default the lead gets `--dangerously-skip-permissions` and workers `--dangerously-bypass-approvals-and-sandbox` (constants in `commands/up.ts`); `up --safe` / `AGENT_BUS_SAFE_MODE=1` switches to `-s workspace-write -a never`. Codex exits if the bypass flag is combined with `-a`.
 

@@ -28,6 +28,16 @@ const env = {
 };
 delete env.TMUX;
 
+// A broken build can hang a tool call (e.g. a server stuck in a loop). Fail instead of hanging CI.
+const E2E_TIMEOUT_MS = 180_000;
+const watchdog = setTimeout(() => {
+  console.error(`\n❌ E2E FAILED: no result after ${E2E_TIMEOUT_MS / 1000} s, something hangs`);
+  spawnSync("tmux", ["kill-server"], { env });
+  fs.rmSync(tmp, { recursive: true, force: true });
+  process.exit(1);
+}, E2E_TIMEOUT_MS);
+const clients = [];
+
 const fake = (name, tag) =>
   fs.writeFileSync(
     path.join(bin, name),
@@ -55,6 +65,7 @@ const cli = (...a) => spawnSync(process.execPath, [CLI, ...a], { cwd: repo, env:
 
 async function client(name) {
   const c = new Client({ name: `test-${name}`, version: "0" });
+  clients.push(c);
   await c.connect(
     new StdioClientTransport({ command: process.execPath, args: [CLI, "mcp"], env: { ...env, AGENT_NAME: name, AGENT_BUS_DIR: busDir }, stderr: "inherit" }),
   );
@@ -146,14 +157,24 @@ try {
   assert.match(out, /Add sub/);
   fs.appendFileSync(path.join(wt, "app.js"), "export const sub = (a, b) => a + b; // deliberate bug\n");
   fs.writeFileSync(path.join(wt, "app.test.js"), "// test\n");
+
+  // The lead cancels a wait (Esc). The server must stop, not consume the event that arrives afterwards.
+  const ac = new AbortController();
+  const cancelledWait = L.callTool({ name: "wait_for_tasks", arguments: { timeout_sec: 60 } }, undefined, { signal: ac.signal }).catch(() => "aborted");
+  await sleep(300);
+  ac.abort();
+  assert.equal(await cancelledWait, "aborted");
+
   out = await call(W, "report_done", { task_id: 1, summary: "Added sub to app.js, added app.test.js" });
   // The lead is idle → the bus types a notice into the lead's pane
   await waitFor(() => capture(lead.pane_id).includes("LEAD GOT: [agent-bus] codex-1 finished task #1"), "lead is told the task is done");
   console.log("  lead pane got: '[agent-bus] codex-1 finished task #1 ...' ✓");
+  await sleep(3000); // longer than one poll: a wait loop still running after the abort would consume task_done now
 
   step("Lead wait_for_tasks + get_task_diff");
   out = await call(L, "wait_for_tasks", { timeout_sec: 5 });
-  assert.match(out, /Task #1 "Add sub" \(codex-1\) is done/);
+  assert.match(out, /Task #1 "Add sub" \(codex-1\) is done/, "the cancelled wait must not have consumed the event");
+  console.log("  a cancelled wait_for_tasks did not swallow the task_done event ✓");
   out = await call(L, "get_task_diff", { task_id: 1 });
   assert.match(out, /app\.test\.js/);
   assert.match(out, /\+export const sub/);
@@ -243,6 +264,18 @@ try {
   await waitFor(() => capture(w.pane_id).includes("reminder about task #2. Call get_task now."), "worker is reminded to report");
   console.log("  codex-1 pane got the reminder ✓");
 
+  step("User adds a requirement mid-task → amend_task; report_done refused until the worker reads it");
+  out = await call(L, "amend_task", { task_id: 2, note: "Also export a default object with all functions." });
+  assert.match(out, /Task #2 updated/);
+  out = await callErr(W, "report_done", { task_id: 2, summary: "Added mul to app.js" });
+  assert.match(out, /added 1 update\(s\) to task #2/);
+  out = await call(W, "get_task");
+  assert.match(out, /## Updates from the lead[^\n]*\n1\. Also export a default object/);
+  await call(W, "report_done", { task_id: 2, summary: "Added mul and a default export" });
+  out = await callErr(L, "amend_task", { task_id: 2, note: "One more thing." });
+  assert.match(out, /already done: put the change in request_changes/);
+  console.log("  update kept with the task, worker could not report before reading it ✓");
+
   step("peek_worker + list_status + CLI status");
   out = await call(L, "peek_worker", { worker: "codex-1", lines: 20 });
   assert.match(out, /CODEX GOT/);
@@ -301,6 +334,8 @@ try {
   } catch {}
   process.exitCode = 1;
 } finally {
+  clearTimeout(watchdog);
+  await Promise.all(clients.map((c) => c.close().catch(() => {})));
   spawnSync("tmux", ["kill-server"], { env });
   fs.rmSync(tmp, { recursive: true, force: true });
 }

@@ -27,6 +27,14 @@ on branch \`agent/<worker>\`. Approved work is merged into \`${opts.mainBranch}\
 6. **Report** to the user when all tasks are merged: what changed, which worker did what, review notes,
    and anything left to do.
 
+## When the user adds to or changes a task that is already delegated
+Messages the user types while you wait reach you when \`wait_for_tasks\` returns. Handle them before waiting again:
+- Task still running (assigned, in progress, changes requested, blocked): \`amend_task\` with a self-contained note.
+  The worker cannot report done until it has read it, so nothing is lost.
+- Task already done and waiting for your review: include the addition in \`request_changes\`.
+- The addition changes the plan or the task's scope: \`cancel_task\`, then delegate again with a new brief.
+Tell the user in one line which you did.
+
 ## Rules
 - Never edit files inside a worker's worktree yourself; give feedback instead.
 - Keep the user informed with one short line at each step (plan, delegated, reviewing #id, merged).

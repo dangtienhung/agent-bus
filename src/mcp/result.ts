@@ -6,11 +6,16 @@ export type ToolResult = { content: { type: "text"; text: string }[]; isError?: 
 export const text = (t: string): ToolResult => ({ content: [{ type: "text", text: t }] });
 export const fail = (t: string): ToolResult => ({ content: [{ type: "text", text: t }], isError: true });
 
+/** The part of the SDK's per-request context the tools use: aborted when the client cancels the call. */
+export interface CallContext {
+  signal?: AbortSignal;
+}
+
 /** Wrap a tool handler so that thrown errors come back to the agent as an error result. */
-export function safe<A>(fn: (a: A) => Promise<ToolResult> | ToolResult) {
-  return async (a: A): Promise<ToolResult> => {
+export function safe<A>(fn: (a: A, call: CallContext) => Promise<ToolResult> | ToolResult) {
+  return async (a: A, call: CallContext = {}): Promise<ToolResult> => {
     try {
-      return await fn(a);
+      return await fn(a, call);
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e));
     }

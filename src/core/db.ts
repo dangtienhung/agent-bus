@@ -229,12 +229,22 @@ export function markDelivered(db: Database.Database, ids: number[]): void {
   tx(ids);
 }
 
-/** Mark the task-related notifications (assignment, feedback, reminders) for `to` as read. */
+/** Message kinds that `get_task` answers: reading the task marks them read. */
+export const TASK_NOTICE_KINDS = ["task_assigned", "changes_requested", "reminder", "task_amended"];
+
+/** Mark the task-related notifications (assignment, feedback, reminders, updates) for `to` as read. */
 export function markTaskNoticesRead(db: Database.Database, to: string, taskId: number): void {
   db.prepare(
     `UPDATE messages SET read_at = datetime('now'), delivered_at = COALESCE(delivered_at, datetime('now'))
-     WHERE to_agent = ? AND task_id = ? AND kind IN ('task_assigned','changes_requested','reminder') AND read_at IS NULL`,
-  ).run(to, taskId);
+     WHERE to_agent = ? AND task_id = ? AND kind IN (${TASK_NOTICE_KINDS.map(() => "?").join(",")}) AND read_at IS NULL`,
+  ).run(to, taskId, ...TASK_NOTICE_KINDS);
+}
+
+/** Every message of `kind` about `taskId` sent to `to`, oldest first (read or not). */
+export function taskMessages(db: Database.Database, m: { to: string; kind: string; taskId: number }): Message[] {
+  return db
+    .prepare("SELECT * FROM messages WHERE to_agent = ? AND kind = ? AND task_id = ? ORDER BY id")
+    .all(m.to, m.kind, m.taskId) as Message[];
 }
 
 /** Whether a message of `kind` about `taskId` was ever sent to `to` (used to report an event once). */
@@ -242,12 +252,27 @@ export function hasMessage(db: Database.Database, m: { to: string; kind: string;
   return !!db.prepare("SELECT 1 FROM messages WHERE to_agent = ? AND kind = ? AND task_id = ? LIMIT 1").get(m.to, m.kind, m.taskId);
 }
 
-export function countUnread(db: Database.Database, to: string, opts: { excludeKinds?: string[] } = {}): number {
+export function countUnread(
+  db: Database.Database,
+  to: string,
+  opts: { excludeKinds?: string[]; kind?: string; taskId?: number } = {},
+): number {
   const ex = opts.excludeKinds ?? [];
-  const filter = ex.length ? ` AND kind NOT IN (${ex.map(() => "?").join(",")})` : "";
-  const row = db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE to_agent = ? AND read_at IS NULL${filter}`).get(to, ...ex) as {
-    n: number;
-  };
+  const where = ["to_agent = ?", "read_at IS NULL"];
+  const params: (string | number)[] = [to];
+  if (ex.length) {
+    where.push(`kind NOT IN (${ex.map(() => "?").join(",")})`);
+    params.push(...ex);
+  }
+  if (opts.kind !== undefined) {
+    where.push("kind = ?");
+    params.push(opts.kind);
+  }
+  if (opts.taskId !== undefined) {
+    where.push("task_id = ?");
+    params.push(opts.taskId);
+  }
+  const row = db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE ${where.join(" AND ")}`).get(...params) as { n: number };
   return row.n;
 }
 
