@@ -21,10 +21,10 @@ repo, run `agent-bus up`, then use /worker-codex in the lead pane (left)." Do no
 ## 1. Understand, then decide what to delegate
 
 - Read only what you need to write good briefs: the relevant files, the project's conventions (CLAUDE.md, AGENTS.md,
-  README), and how tests run (package.json scripts, lockfile: bun.lock → bun, pnpm-lock.yaml → pnpm,
+  README), and how tests run (`Cargo.toml` / `Cargo.lock` → cargo; package.json scripts, lockfile: bun.lock → bun, pnpm-lock.yaml → pnpm,
   package-lock.json → npm, yarn.lock → yarn).
 - **Bugs:** find the root cause yourself first (logs, running app, database, reproducing the call). Workers run in a
-  fresh worktree without `.env`, `node_modules`, a running dev server or login tokens, so they are poor at this. Then
+  fresh worktree without `.env`, `target/`, `node_modules`, a running dev server or login tokens, so they are poor at this. Then
   delegate the fix, with the cause and how to verify it.
 - Run `git status --short`. Workers start from the last commit: uncommitted changes in the main checkout are
   invisible to them, and approved work is merged into this checkout. If the request depends on uncommitted work, tell

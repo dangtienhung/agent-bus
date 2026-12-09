@@ -4,30 +4,34 @@ agent-bus has no daemon. Each agent (the Claude lead and every Codex worker) spa
 
 ## Source layout
 
-```
+```text
+Cargo.toml          crate metadata and version
 src/
-  cli.ts            entry point (the `agent-bus` bin): argv dispatch, help, error handling
-  version.ts        package version, read from package.json
+  main.rs           binary entry: argv dispatch, help, error and hook-panic handling
   commands/         user commands (up, status, down) and internal ones (hook, register-lead, mark-stopped)
   core/             session state and domain logic
-    db.ts             SQLite schema, types and queries
-    context.ts        per-process session context and state-directory paths
-    delivery.ts       waking agents up: one-line notices typed into idle panes
-    workers.ts        worker lifecycle: worktree, Codex launch script, pane, reuse, stop
-    tasks.ts          task operations shared by tools (cancel)
-  mcp/              MCP server and tools
-    server.ts         picks the tool set from AGENT_NAME
-    lead-tools.ts     delegate_task, wait_for_tasks, get_task_diff, request_changes, approve_task, cancel_task, ...
-    worker-tools.ts   get_task, report_done, report_blocked
-    shared-tools.ts   send_message, read_inbox, list_status
-    result.ts         result helpers and formatting
-  hooks/            Codex `notify` and Claude Code Stop / UserPromptSubmit hooks
+    db.rs             SQLite schema, types and queries (rusqlite)
+    context.rs        per-process session context and state-directory paths
+    delivery.rs       waking agents up: one-line notices typed into idle panes
+    workers.rs        worker lifecycle: worktree, Codex launch script, pane, reuse, stop
+    tasks.rs          task operations shared by tools (cancel)
+  mcp/              rmcp server and tools
+    server.rs         picks the tool set from AGENT_NAME
+    lead_tools.rs     delegate_task, wait_for_tasks, get_task_diff, request_changes, approve_task, cancel_task, ...
+    worker_tools.rs   get_task, report_done, report_blocked
+    shared_tools.rs   send_message, read_inbox, list_status
+    params.rs         tool input types and descriptions
+    result.rs         result helpers and formatting
+    tools_reference.json  normalized tool schema fixture
+  hooks/            Codex notify and Claude Code Stop / UserPromptSubmit hooks
   prompts/          lead system prompt, worker start prompt and rules
   infra/            thin wrappers around external tools: git, tmux, child processes
 test/
-  unit.test.mjs     node:test unit tests for pure helpers (run against dist/)
-  e2e.mjs           end-to-end scenario with fake agents
+  e2e.mjs           Node-driven end-to-end scenario with fake agents
+  tools-list.mjs    normalized lead and worker tool lists for a supplied binary
 ```
+
+Rust unit tests live in `#[cfg(test)]` modules beside the implementation.
 
 Dependencies point one way: `commands`, `mcp`, `hooks` → `core` → `infra`; `prompts` has no dependencies.
 
@@ -43,7 +47,7 @@ Dependencies point one way: `commands`, `mcp`, `hooks` → `core` → `infra`; `
 | `lead-prompt.md`, `claude-mcp.json`, `claude-settings.json` | generated Claude flags |
 | `logs/hooks.log` | errors raised inside hooks |
 
-The `meta` table holds the session configuration written once by `up`: repo root, main branch, worker and review limits, absolute paths of `node` and `dist/cli.js`, Codex arguments, `PATH`, the project check command, and the tmux socket. Processes started by Codex run with a filtered environment and without `$TMUX`, so they read everything from `meta` and talk to tmux through the saved socket.
+The `meta` table holds the session configuration written once by `up`: repo root, main branch, worker and review limits, the absolute path of the running binary (`context::self_exe()`, stored as `meta.cli`), Codex arguments, `PATH`, the project check command, and the tmux socket. Processes started by Codex run with a filtered environment and without `$TMUX`, so they read everything from `meta` and talk to tmux through the saved socket. Generated scripts, hook commands and MCP clients invoke the binary directly; there is no `meta.node`.
 
 ## Waking agents up
 
@@ -78,7 +82,7 @@ A Codex `PostToolUse` hook returning `additionalContext` would be another way in
 
 ## Waiting for workers
 
-`wait_for_tasks` polls the database every 2.5 s. Its default timeout is 110 s: Claude Code only hands the lead what the user typed once the running tool call returns, so a short wait keeps the user from waiting long to be heard. When the call is cancelled (the MCP request's abort signal, e.g. Esc), the loop stops without reading the inbox, so no event is consumed by a result nobody receives. It is **edge-triggered**: it returns on a new event, that is an unread message for the lead (`task_done`, `task_blocked`, `worker_stopped`, chat), or when nothing is left in flight, or on timeout. A task that was already reported and is still waiting for review is listed under "Still waiting for you" but does not make the next call return at once, so the lead can review one task while it waits for the others.
+`wait_for_tasks` polls the database every 2.5 s. Its default timeout is 110 s: Claude Code only hands the lead what the user typed once the running tool call returns, so a short wait keeps the user from waiting long to be heard. When the call is cancelled (the MCP request's cancellation token, e.g. Esc), the loop stops without reading the inbox, so no event is consumed by a result nobody receives. It is **edge-triggered**: it returns on a new event, that is an unread message for the lead (`task_done`, `task_blocked`, `worker_stopped`, chat), or when nothing is left in flight, or on timeout. A task that was already reported and is still waiting for review is listed under "Still waiting for you" but does not make the next call return at once, so the lead can review one task while it waits for the others.
 
 A worker that dies mid-task never reports. Its launch script runs `mark-stopped`, which posts a `worker_stopped` message once per task; `wait_for_tasks` does the same when it finds the worker's pane gone (e.g. the pane was killed). Tasks of dead workers no longer count as in flight.
 
@@ -88,9 +92,9 @@ By default the lead runs with `--dangerously-skip-permissions` and workers with 
 
 ## Git
 
-- Workers never commit. The lead reviews uncommitted changes through **snapshots**: `snapshotTree` copies the worker's index to a temporary file, runs `git add -A` and `git write-tree` against it (`GIT_INDEX_FILE`), and returns a tree hash. New files are included, ignored files are not, and the worker's own index and files are never touched.
+- Workers never commit. The lead reviews uncommitted changes through **snapshots**: `snapshot_tree` copies the worker's index to a temporary file, runs `git add -A` and `git write-tree` against it (`GIT_INDEX_FILE`), and returns a tree hash. New files are included, ignored files are not, and the worker's own index and files are never touched.
 - `get_task_diff` diffs two tree-ish objects. To keep the lead's context small, it returns the file list with line counts, and the patch only when it is at most 12,000 characters (`INLINE_DIFF_CHARS`, about 3k tokens). Otherwise the lead asks for specific `files`. `request_changes` stores a snapshot in `tasks.review_tree`; in later rounds the default scope (`auto`) diffs from that snapshot, so the lead only re-reads what the worker changed since its feedback. Snapshots are unreachable objects, kept until `git gc` prunes them (2 weeks by default); if one is gone, the full diff is used.
 - **Merge check.** Other tasks may be merged while one is running. `get_task_diff` wraps the snapshot in a throwaway commit on top of the task's base (`commit-tree`) and runs `git merge-tree --write-tree` against the main branch: a merge computed in the object store only, with no worktree, index or ref touched (git ≥ 2.38). It reports a clean merge or the conflicting paths.
-- **Updating a task's base.** `request_changes` with `update_base: true` moves the worker's changes onto the latest main branch (`moveChangesOnto`): snapshot, `merge-tree`, `reset --hard` to the main branch, `read-tree -u --reset` of the merged tree, then `reset` so the work shows as uncommitted again. Conflicting files keep markers labelled with the branch name and "your changes". `tasks.base_commit` becomes the new base and `review_tree` is cleared, so later diffs show only the task's own work.
+- **Updating a task's base.** `request_changes` with `update_base: true` moves the worker's changes onto the latest main branch (`move_changes_onto`): snapshot, `merge-tree`, `reset --hard` to the main branch, `read-tree -u --reset` of the merged tree, then `reset` so the work shows as uncommitted again. Conflicting files keep markers labelled with the branch name and "your changes". `tasks.base_commit` becomes the new base and `review_tree` is cleared, so later diffs show only the task's own work.
 - `approve_task` refuses to merge when the main repo is no longer on the branch `up` started on, or when the merge check finds a conflict (nothing is committed, so the worker can still fix it). Then it runs the project check, if `up --check` / `AGENT_BUS_CHECK_CMD` set one: `bash -c` in the worktree, in its own process group, killed after `AGENT_BUS_CHECK_TIMEOUT_SEC` (600 s) or when the call is cancelled, without blocking the MCP server. A failure returns the last 4,000 characters of output and commits nothing. Otherwise it commits everything in the worktree on the worker branch, then runs `git merge --no-ff` into that branch. If that merge still conflicts, it runs `git merge --abort` and reports the conflicting files.
 - A worker is reused only when its pane is alive, it holds no task, its worktree is clean and its branch is already merged into `HEAD`. Before a new task, its worktree is hard-reset to the main repo's `HEAD`.

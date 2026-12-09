@@ -98,7 +98,7 @@ pub fn paths(dir: &Path) -> Paths {
         claude_settings: dir.join("claude-settings.json"),
     }
 }
-/// Same as locateBusDir in context.ts, including setting AGENT_BUS_DIR.
+/// Locate the session state directory, including setting AGENT_BUS_DIR.
 pub fn locate_bus_dir() -> anyhow::Result<PathBuf> {
     if let Some(dir) = std::env::var_os("AGENT_BUS_DIR").filter(|s| !s.is_empty()) {
         return Ok(dir.into());
