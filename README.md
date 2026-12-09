@@ -97,7 +97,7 @@ Splitting work across coding agents also creates coordination work: assigning ta
 - **Every diff reviewed.** Claude reads the changes and runs tests before approving or requesting fixes.
 - **Isolated worktrees.** Each worker gets its own checkout and `agent/codex-N` branch.
 - **Change your mind mid-task.** Tell the lead; `amend_task` delivers the update to the running worker.
-- **Nothing pushed.** Approved work is merged locally. You review it before pushing.
+- **Local merges by default.** Approved work is merged locally. Unattended runs with `--pr` push a run branch and open a pull request.
 
 Claude handles planning and review; Codex writes the code.
 
@@ -129,6 +129,30 @@ bash scripts/demo.sh --safe           # other flags go to agent-bus up
 
 If `claude` is a shell alias or function, the script looks for the real binary. Set `AGENT_BUS_CLAUDE_BIN=/path/to/claude` if it picks the wrong one.
 
+## Unattended runs
+
+Use `agent-bus run "<goal>"` for a goal the lead can pursue without further user input, or `agent-bus run --spec FILE` to read the goal from a file. It starts a session like `up`, accepts all `up` options, and gives the lead the goal as its first prompt. The lead works without asking the user questions, records assumptions, and ends the run with the `finish_run` MCP tool.
+
+```bash
+agent-bus run --pr --check "cargo test" "Add a --json flag to status"
+agent-bus run --spec SPEC.md
+```
+
+With `--pr`, start with a clean working tree, a git remote and the `gh` CLI available. The run creates `agent-bus/run-<UTC timestamp>` from the current branch, and approved tasks merge into that new branch. When `finish_run` reports `succeeded`, it pushes the branch and opens one pull request. Without `--pr`, approved tasks merge into the current branch as with `up`.
+
+Follow the workers or read progress from another terminal:
+
+```bash
+agent-bus view
+agent-bus status --progress
+```
+
+The goal is saved in `.agent-bus/run/goal.md`. `.agent-bus/run/progress.md` is regenerated after every lead turn. `finish_run` takes `status` (`succeeded`, `failed` or `needs_human`) and `summary`, refuses `succeeded` while tasks are open, and writes `.agent-bus/run/report.md`. The bus database keeps `run_status` as `running` until the run ends with one of those three outcomes.
+
+If the lead closes or crashes, `agent-bus run --resume` restarts the lead of the last run with its saved goal and progress. The original start time and budget are kept.
+
+`--run-budget-min N` or `AGENT_BUS_RUN_BUDGET_MIN` sets the run budget in minutes (default `240`; `0` disables it). Once the run exceeds the budget, `wait_for_tasks` tells the lead once to wrap up with `needs_human`. See the [harness roadmap](docs/harness-roadmap.md) for the Phase 1 design and later phases.
+
 ## Commands
 
 Run these from your project's git repository:
@@ -136,7 +160,10 @@ Run these from your project's git repository:
 | Command | Purpose |
 |---|---|
 | `agent-bus up` | Open the tmux session, or reattach to an existing one |
+| `agent-bus run "<goal>"` / `agent-bus run --spec FILE` | Start an unattended run with a goal or spec file |
+| `agent-bus run --resume` | Restart the lead of the last run with its goal and progress |
 | `agent-bus status` | Show agents and tasks; use from another terminal |
+| `agent-bus status --progress` | Print `.agent-bus/run/progress.md` |
 | `agent-bus status --reviews [N]` | Show the last N review decisions from `.agent-bus/logs/reviews.jsonl` |
 | `agent-bus status --line` | Print compact worker states and task numbers for the tmux status bar |
 | `agent-bus view [lead\|workers]` | Select and attach to a window; defaults to `workers` |
@@ -158,6 +185,15 @@ Run these from your project's git repository:
 | `--check CMD` | `AGENT_BUS_CHECK_CMD`, or none | Self-check before `report_done` and required check before merging |
 
 The `--check` command runs with `bash -c` in the worker's worktree, before `report_done` and again at `approve_task`. A worktree is a fresh checkout: it has no `node_modules`, build output or other ignored files. Install what the check needs in the command itself, for example `--check "npm ci && npm test"`. A failing self-check refuses `report_done`, so the worker fixes it before review. Its timeout is the smaller of `AGENT_BUS_CHECK_TIMEOUT_SEC` and 270 seconds; a timeout allows reporting, and approval runs the check again. When the approval check fails, `approve_task` commits nothing and gives the lead the end of the output (about 4,000 characters), which it sends back to the worker.
+
+`run` accepts every `up` option above, plus:
+
+| Option | Default | Purpose |
+|---|---|---|
+| `--spec FILE` | None | Read the goal from a file instead of a positional goal |
+| `--resume` | Off | Restart the last run's lead, retaining its start time and budget |
+| `--pr` | Off | Require a clean tree, merge into a new run branch, then push and open one pull request on success; requires a git remote and `gh` |
+| `--run-budget-min N` | `AGENT_BUS_RUN_BUDGET_MIN`, or `240` | Warn the lead once to finish with `needs_human` after N minutes; `0` disables |
 
 ## Examples
 
@@ -239,13 +275,13 @@ Only run this on a machine and a repository you are willing to let the agents ch
 
 - The first time, Claude shows a warning dialog in the lead pane. Accept it once; Claude remembers it.
 - Claude refuses this mode when run as root or with `sudo`.
-- Nothing is pushed: approved work is merged into your local branch, and you review it before pushing.
+- With `up` or `run` without `--pr`, approved work is merged into your local branch for you to review before pushing. A successful `run --pr` pushes its run branch and opens a pull request.
 
 `agent-bus up --safe` (or `AGENT_BUS_SAFE_MODE=1`) brings back Claude's permission prompts and runs Codex with `-s workspace-write -a never`: writes only inside its worktree, no network, never asks.
 
 ## Configuration
 
-Environment variables read by `agent-bus up`:
+Environment variables read by `agent-bus up` and `agent-bus run` (run budget applies only to `run`):
 
 | Variable | Default | Notes |
 |---|---|---|
@@ -259,6 +295,7 @@ Environment variables read by `agent-bus up`:
 | `AGENT_BUS_ENTER_DELAY_MS` | `700` | Pause before Enter when typing into a pane. Raise it if a TUI swallows the Enter |
 | `AGENT_BUS_CHECK_CMD` | (none) | Same as `up --check`: self-check before `report_done` and required check before `approve_task` merges |
 | `AGENT_BUS_TASK_BUDGET_MIN` | `60` | Same as `up --task-budget-min N`: warn once per task after N minutes open; `0` disables |
+| `AGENT_BUS_RUN_BUDGET_MIN` | `240` | Same as `run --run-budget-min N`: warn once per run to finish with `needs_human` after N minutes; `0` disables |
 | `AGENT_BUS_STARTUP_STALL_SEC` | `90` | Warn once per launch when an assigned worker has not called `get_task`; `0` disables |
 | `AGENT_BUS_CHECK_TIMEOUT_SEC` | `600` | Approval check timeout in seconds; `report_done` uses the smaller of this and 270 seconds and allows reporting on timeout |
 
@@ -273,7 +310,7 @@ The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in
 
 | Lead (Claude) | Worker (Codex) | Both |
 |---|---|---|
-| `delegate_task`, `wait_for_tasks`, `get_task_diff`, `request_changes`, `approve_task`, `amend_task`, `cancel_task`, `peek_worker`, `restart_worker`, `stop_worker` | `get_task`, `report_done`, `report_blocked` | `send_message`, `read_inbox`, `list_status` |
+| `delegate_task`, `wait_for_tasks`, `get_task_diff`, `request_changes`, `approve_task`, `amend_task`, `cancel_task`, `peek_worker`, `restart_worker`, `stop_worker`, `finish_run` | `get_task`, `report_done`, `report_blocked` | `send_message`, `read_inbox`, `list_status` |
 
 `restart_worker` relaunches a stopped or stuck worker in its existing pane (or replaces a missing pane), keeping its task, branch, worktree and uncommitted changes. Optional `codex_args` updates the session arguments for every later worker launch; `""` clears them. Automatic delegation also revives stopped workers with no open task, a clean worktree and a branch merged into `HEAD`.
 
