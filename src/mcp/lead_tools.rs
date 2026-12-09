@@ -218,6 +218,7 @@ impl BusServer {
                     } else {
                         in_flight += 1;
                         report_worker_not_started(t)?;
+                        report_task_over_budget(t)?;
                     }
                 }
                 let unread = count_unread(&c.db(), LEAD, &UnreadFilter::default())?;

@@ -6,6 +6,7 @@ pub mod mcp;
 pub mod prompts;
 
 use crate::core::db::DEFAULT_STARTUP_STALL_SEC;
+use crate::core::workers::DEFAULT_TASK_BUDGET_MIN;
 use commands::up::{
     BYPASS_CLAUDE_ARGS, BYPASS_CODEX_ARGS, DEFAULT_CHECK_TIMEOUT_SEC, SAFE_CODEX_ARGS,
 };
@@ -18,7 +19,7 @@ fn help() -> String {
         r#"agent-bus {version}: a Claude Code lead delegates to Codex CLI workers in tmux, then reviews and merges their work.
 
 Usage (run inside your project's git repository):
-  agent-bus up [--max-workers 3] [--max-rounds 3] [--session NAME] [--no-attach] [--safe] [--check CMD] [--layout background|split]
+  agent-bus up [--max-workers 3] [--max-rounds 3] [--session NAME] [--no-attach] [--safe] [--check CMD] [--layout background|split] [--task-budget-min N]
         Open the tmux session: Claude in `lead`, Codex in a background `workers` window (default).
         --layout split: put workers beside the lead. F2 toggles lead/workers when available.
         Agents run without permission prompts or sandbox unless --safe is given.
@@ -46,6 +47,7 @@ Environment (read by `up`):
   AGENT_BUS_ENTER_DELAY_MS  default: 700, pause before Enter when typing into a pane
   AGENT_BUS_CHECK_CMD       same as --check
   AGENT_BUS_STARTUP_STALL_SEC  default: {DEFAULT_STARTUP_STALL_SEC}, warn when a worker has not picked up its task; 0 disables
+  AGENT_BUS_TASK_BUDGET_MIN  default: {DEFAULT_TASK_BUDGET_MIN}, warn once when a task exceeds this many minutes; same as --task-budget-min; 0 disables
   AGENT_BUS_CHECK_TIMEOUT_SEC  default: {DEFAULT_CHECK_TIMEOUT_SEC}, the check command is killed after this
 
 Internal commands: mcp, hook <codex-notify|claude-stop|claude-busy>, register-lead, mark-stopped <name>"#,
@@ -193,6 +195,8 @@ mod tests {
             "AGENT_BUS_CHECK_CMD",
             "AGENT_BUS_CHECK_TIMEOUT_SEC",
             "AGENT_BUS_STARTUP_STALL_SEC",
+            "AGENT_BUS_TASK_BUDGET_MIN",
+            "--task-budget-min",
         ] {
             assert!(help.contains(name), "help missing {name}");
         }

@@ -1,6 +1,7 @@
 use crate::commands::args::{flag, int_opt, nonnegative_int_opt, opt};
 use crate::core::context::{paths, self_exe, Paths, BUS_DIR_NAME};
 use crate::core::db::{open_db, set_meta, DEFAULT_STARTUP_STALL_SEC};
+use crate::core::workers::DEFAULT_TASK_BUDGET_MIN;
 use crate::infra::git::{current_branch, exclude_locally, git_root, has_commits, uncommitted};
 use crate::infra::shell::{resolve_bin, shq, which};
 use crate::infra::tmux::{Tmux, PANE_BORDER_FORMAT};
@@ -108,6 +109,24 @@ fn startup_stall_timeout(raw: Option<&str>) -> anyhow::Result<u64> {
         }
     }
     anyhow::bail!("AGENT_BUS_STARTUP_STALL_SEC must be a non-negative integer (seconds).")
+}
+
+fn task_budget(args: &[String], env: Option<&str>) -> anyhow::Result<i64> {
+    let name = "--task-budget-min / AGENT_BUS_TASK_BUDGET_MIN";
+    let default = DEFAULT_TASK_BUDGET_MIN.to_string();
+    let raw = if let Some(i) = args.iter().position(|arg| arg == "--task-budget-min") {
+        args.get(i + 1).map(String::as_str).unwrap_or("")
+    } else {
+        env.unwrap_or(&default)
+    };
+    if !raw.is_empty() {
+        if let Ok(n) =
+            nonnegative_int_opt(&[name.into(), raw.into()], name, DEFAULT_TASK_BUDGET_MIN)
+        {
+            return Ok(n);
+        }
+    }
+    anyhow::bail!("{name} must be a non-negative integer (minutes).")
 }
 
 // Fixed layouts preserve JSON.stringify insertion order and omit its trailing newline.
@@ -279,6 +298,10 @@ pub fn up(args: &[String]) -> anyhow::Result<()> {
     let timeout = check_timeout(std::env::var("AGENT_BUS_CHECK_TIMEOUT_SEC").ok().as_deref())?;
     let startup_stall =
         startup_stall_timeout(std::env::var("AGENT_BUS_STARTUP_STALL_SEC").ok().as_deref())?;
+    let task_budget = task_budget(
+        args,
+        std::env::var("AGENT_BUS_TASK_BUDGET_MIN").ok().as_deref(),
+    )?;
     let meta = [
         ("root", root.clone()),
         ("main_branch", branch.clone()),
@@ -316,6 +339,7 @@ pub fn up(args: &[String]) -> anyhow::Result<()> {
         ("check_cmd", check_cmd.clone()),
         ("check_timeout_sec", timeout.to_string()),
         ("startup_stall_sec", startup_stall.to_string()),
+        ("task_budget_min", task_budget.to_string()),
     ];
     for (k, v) in meta {
         set_meta(&db, k, &v)?;
@@ -491,6 +515,30 @@ mod tests {
                 "AGENT_BUS_STARTUP_STALL_SEC must be a non-negative integer (seconds)."
             );
         }
+    }
+
+    #[test]
+    fn task_budgets_validate_cli_env_and_default() {
+        assert_eq!(task_budget(&[], None).unwrap(), 60);
+        for raw in ["0", "0.0", "0e0", " 0 ", "0x0", "0b0", "0o0"] {
+            assert_eq!(task_budget(&[], Some(raw)).unwrap(), 0);
+        }
+        for raw in ["2", "2.0", "2e0", " 2 ", "0x2", "0b10", "0o2", "+2"] {
+            assert_eq!(task_budget(&[], Some(raw)).unwrap(), 2);
+            assert_eq!(
+                task_budget(&["--task-budget-min".into(), raw.into()], Some("invalid")).unwrap(),
+                2
+            );
+        }
+        for raw in ["", " ", "-1", "1.5", "NaN", "Infinity", "2x"] {
+            for result in [
+                task_budget(&[], Some(raw)),
+                task_budget(&["--task-budget-min".into(), raw.into()], None),
+            ] {
+                assert_eq!(result.unwrap_err().to_string(), "--task-budget-min / AGENT_BUS_TASK_BUDGET_MIN must be a non-negative integer (minutes).");
+            }
+        }
+        assert!(task_budget(&["--task-budget-min".into()], Some("60")).is_err());
     }
 
     #[test]
