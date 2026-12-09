@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Usage: node test/tools-list.mjs [binary]   (no binary: dist/cli.js under Node)
+// Usage: node test/tools-list.mjs [binary]   (default: AGENT_BUS_BIN or target/release/agent-bus)
 // Prints {lead: [...], worker: [...]} with name, description and inputSchema of every tool, sorted.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -10,8 +10,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const bin = process.argv[2] ? path.resolve(process.argv[2]) : null;
-const cmd = bin ? [bin] : [process.execPath, path.resolve(here, "../dist/cli.js")];
+const bin = path.resolve(process.argv[2] || process.env.AGENT_BUS_BIN || path.join(here, "../target/release/agent-bus"));
+if (!fs.existsSync(bin)) {
+  console.error(`Binary not found: ${bin}. Run \`cargo build --release\` or pass a binary path.`);
+  process.exit(1);
+}
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ab-tools-"));
 const db = new Database(path.join(dir, "bus.db"));
@@ -28,7 +31,7 @@ const sortKeys = (v) =>
 
 async function list(name) {
   const c = new Client({ name: "tools-list", version: "0" });
-  await c.connect(new StdioClientTransport({ command: cmd[0], args: [...cmd.slice(1), "mcp"], env: { ...process.env, AGENT_NAME: name, AGENT_BUS_DIR: dir } }));
+  await c.connect(new StdioClientTransport({ command: bin, args: ["mcp"], env: { ...process.env, AGENT_NAME: name, AGENT_BUS_DIR: dir } }));
   const { tools } = await c.listTools();
   await c.close();
   return tools.map((t) => sortKeys({ name: t.name, description: t.description, inputSchema: t.inputSchema })).sort((a, b) => a.name.localeCompare(b.name));
