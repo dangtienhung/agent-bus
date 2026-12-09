@@ -1,0 +1,16 @@
+{
+  // Agent worktrees and build output are full copies of the repo: keep VS Code from watching and indexing them.
+  "files.watcherExclude": {
+    "**/.agent-bus/**": true,
+    "**/.claude/worktrees/**": true,
+    "**/target/**": true,
+    "**/node_modules/**": true,
+    "**/dist/**": true
+  },
+  "search.exclude": {
+    "**/.agent-bus/**": true,
+    "**/.claude/worktrees/**": true,
+    "**/target/**": true,
+    "**/dist/**": true
+  }
+}
