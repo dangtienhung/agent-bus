@@ -3,7 +3,7 @@ use rmcp::{
     model::CallToolRequestParams, service::RunningService, transport::TokioChildProcess,
     RoleClient, ServiceExt,
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     ffi::{OsStr, OsString},
@@ -118,8 +118,13 @@ impl Harness {
     fn tmux(&self, args: &[&str]) -> String {
         self.sh("tmux", args, &self.repo)
     }
-    fn capture(&self, pane: &str) -> String {
-        self.tmux(&["capture-pane", "-p", "-J", "-t", pane, "-S", "-50"])
+    fn capture(&self, pane: &str) -> Option<String> {
+        let out = self
+            .command("tmux", &self.repo)
+            .args(["capture-pane", "-p", "-J", "-t", pane, "-S", "-50"])
+            .output()
+            .unwrap();
+        out.status.success().then(|| stdout(&out))
     }
     fn cli(&self, args: &[&str]) -> Output {
         self.command(&self.binary, &self.repo)
@@ -141,7 +146,9 @@ impl Harness {
                 [name],
                 |r| r.get(0),
             )
+            .optional()
             .unwrap()
+            .flatten()
     }
     fn task_status(&self, id: i64) -> String {
         self.db()
@@ -167,7 +174,11 @@ impl Harness {
             .unwrap()
     }
     async fn pane_has(&self, pane: &str, needle: &str, what: &str) {
-        wait_for(|| self.capture(pane).contains(needle), what).await;
+        wait_for(
+            || self.capture(pane).is_some_and(|text| text.contains(needle)),
+            what,
+        )
+        .await;
     }
 }
 
@@ -318,10 +329,11 @@ async fn scenario(h: &Harness) {
     println!("{}", stdout(&up).trim());
     has!(read(h.repo.join(".git/info/exclude")), ".agent-bus/");
     wait_for(
-        || h.agent("lead", "pane_id").is_some(),
+        || h.repo.join(".agent-bus/bus.db").exists() && h.agent("lead", "pane_id").is_some(),
         "lead registers its pane",
     )
     .await;
+    assert_eq!(h.agent("not-registered", "pane_id"), None);
     let lead_pane = h.agent("lead", "pane_id").unwrap();
     h.pane_has(&lead_pane, "LEAD started", "fake claude starts")
         .await;
