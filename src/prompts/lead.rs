@@ -1,11 +1,40 @@
+#[derive(Clone, Copy, Debug)]
+pub struct RunPromptOpts {
+    pub pr: bool,
+}
+
 pub struct LeadPromptOpts<'a> {
     pub max_workers: u32,
     pub max_rounds: u32,
     pub main_branch: &'a str,
     pub check_cmd: Option<&'a str>,
+    pub run: Option<RunPromptOpts>,
 }
 
 pub fn lead_prompt(o: &LeadPromptOpts) -> String {
+    let run = o
+        .run
+        .map(|run| {
+            format!(
+                r#"
+## Unattended run (overrides instructions to wait for or ask the user)
+Pursue the goal in `.agent-bus/run/goal.md` without waiting for the user or asking questions.
+Choose sensible defaults; record assumptions in task briefs and in the final summary.
+Plan tasks with `acceptance` and keep going until every task is merged.
+When a decision truly needs a person, or the run-budget notice arrives, stop delegating
+and call `finish_run` with `needs_human`.
+Call `finish_run` with `succeeded` only when all tasks are merged and the check passes,
+or with `failed` when the goal cannot be reached.
+{}
+"#,
+                if run.pr {
+                    "Work merges into the run branch; `finish_run` opens one pull request."
+                } else {
+                    "Work merges into the original branch."
+                }
+            )
+        })
+        .unwrap_or_default();
     let check = o.check_cmd.filter(|s| !s.is_empty()).map(|check_cmd| format!(r#"`approve_task` first runs the project check `{check_cmd}` in the worktree and refuses to merge when it fails:
    send the failure to the worker with `request_changes`. Use `skip_check` only when the failure is clearly not caused
    by the task, and tell the user. "#)).unwrap_or_default();
@@ -72,6 +101,46 @@ Tell the user in one line which you did.
 - Keep the user informed with one short line at each step (plan, delegated, reviewing #id, merged).
 - Reply to the user in the language they use.
 - Messages that start with "[agent-bus]" are automatic notifications from the bus, not from the user.
-"#
+{run}"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_section_is_optional_and_covers_stop_conditions() {
+        let mut opts = LeadPromptOpts {
+            max_workers: 3,
+            max_rounds: 3,
+            main_branch: "main",
+            check_cmd: Some("cargo test"),
+            run: None,
+        };
+        let interactive = lead_prompt(&opts);
+        assert!(!interactive.contains("finish_run") && !interactive.contains("goal.md"));
+        for pr in [false, true] {
+            opts.run = Some(RunPromptOpts { pr });
+            let prompt = lead_prompt(&opts);
+            assert!(prompt.starts_with(&interactive));
+            let section = prompt.strip_prefix(&interactive).unwrap();
+            assert!(section.lines().count() <= 15);
+            for text in [
+                "goal.md",
+                "without waiting",
+                "assumptions",
+                "acceptance",
+                "every task is merged",
+                "needs_human",
+                "run-budget",
+                "succeeded",
+                "check passes",
+                "failed",
+            ] {
+                assert!(section.contains(text), "missing {text}");
+            }
+            assert_eq!(section.contains("one pull request"), pr);
+        }
+    }
 }
