@@ -36,6 +36,10 @@
             "default": true,
             "type": "boolean"
           },
+          "rationale": {
+            "description": "Why this is good to merge: which acceptance criteria you checked and how. Saved in .agent-bus/logs/reviews.jsonl.",
+            "type": "string"
+          },
           "skip_check": {
             "default": false,
             "description": "Do not run the project check (only when its failure is not caused by this task)",

@@ -415,6 +415,14 @@ impl BusServer {
                         ..Default::default()
                     },
                 )?;
+                let _ = crate::core::reviews::append(
+                    &c.dir,
+                    &t,
+                    "changes_requested",
+                    t.review_round + 1,
+                    &a.feedback,
+                    None,
+                );
                 post_message(
                     &db,
                     &NewMessage {
@@ -427,8 +435,17 @@ impl BusServer {
                 )?;
             }
             let sent = deliver(&t.worker).await?;
+            let lessons = if t.review_round + 1 >= 2 {
+                format!(
+                    "\nThis task needed feedback {} times. If the cause is a pattern (not a one-off), \
+                    add a one-line rule to AGENTS.md or CLAUDE.md so future briefs and workers avoid it.",
+                    t.review_round + 1
+                )
+            } else {
+                String::new()
+            };
             Ok(text(format!(
-                "Sent round {} feedback to {}{}.{moved}",
+                "Sent round {} feedback to {}{}.{moved}{lessons}",
                 t.review_round + 1,
                 t.worker,
                 if sent {
@@ -574,6 +591,23 @@ impl BusServer {
                         ..Default::default()
                     },
                 )?;
+                let _ = crate::core::reviews::append(
+                    &c.dir,
+                    &t,
+                    "approved",
+                    t.review_round,
+                    a.rationale.as_deref().unwrap_or_default(),
+                    Some((
+                        if c.check_cmd.is_empty() {
+                            "none"
+                        } else if a.skip_check {
+                            "skipped"
+                        } else {
+                            "passed"
+                        },
+                        status == TaskStatus::Merged,
+                    )),
+                );
                 set_current_task(&db, &t.worker, None)?;
             }
             Ok(text(format!(
