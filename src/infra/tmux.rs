@@ -71,6 +71,22 @@ impl Tmux {
         self.run(&["select-layout", "-t", &win, "main-vertical"]);
         Ok(id)
     }
+    pub fn respawn(&self, pane: &str, cwd: &Path, command: &str) -> anyhow::Result<()> {
+        self.must(&[
+            "respawn-pane",
+            "-k",
+            "-c",
+            &cwd.to_string_lossy(),
+            "-t",
+            pane,
+            command,
+        ])?;
+        Ok(())
+    }
+    pub fn pane_owned_by(&self, pane: &str, name: &str) -> bool {
+        let result = self.run(&["display-message", "-p", "-t", pane, "#{pane_id} #{@agent}"]);
+        result.ok && result.stdout.trim() == format!("{pane} {name}")
+    }
     pub fn label(&self, pane: &str, name: &str) {
         self.run(&["set-option", "-p", "-t", pane, "@agent", name]);
     }
@@ -134,6 +150,33 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
+    #[test]
+    fn pane_ownership_requires_matching_id_and_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-tmux");
+        fs::write(
+            &bin,
+            r##"#!/bin/sh
+[ "$1" = display-message ] && [ "$5" = '#{pane_id} #{@agent}' ] || exit 1
+case "$4" in
+  %1) echo '%1 codex-1' ;;
+  %2) echo '%2 other' ;;
+  %3) echo '%3 ' ;;
+  %4) echo '%1 codex-1' ;;
+  *) exit 1 ;;
+esac
+"##,
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let tmux = Tmux::new(None, bin.to_string_lossy().into_owned());
+        assert!(tmux.pane_owned_by("%1", "codex-1"));
+        assert!(!tmux.pane_owned_by("%2", "codex-1"));
+        assert!(!tmux.pane_owned_by("%3", "codex-1"));
+        assert!(!tmux.pane_owned_by("%4", "codex-1"));
+        assert!(!tmux.pane_owned_by("%missing", "codex-1"));
+    }
+
     #[tokio::test]
     async fn tmux_commands_keep_socket_literal_text_and_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -168,6 +211,7 @@ esac
         assert!(!tmux.pane_alive(Some("%bad")));
         assert_eq!(tmux.window_of("%1").unwrap(), "@1");
         assert_eq!(tmux.split("%1", dir.path(), "echo worker").unwrap(), "%2");
+        tmux.respawn("%1", dir.path(), "echo worker").unwrap();
         tmux.label("%1", "worker");
         tmux.type_text(
             "%1",
@@ -186,6 +230,10 @@ esac
             .lines()
             .all(|line| line.starts_with("<-S><private socket>")));
         assert!(calls.contains("<has-session><-t><=session>"));
+        assert!(calls.contains(&format!(
+            "<respawn-pane><-k><-c><{}><-t><%1><echo worker>",
+            dir.path().display()
+        )));
         assert!(calls.contains("<set-window-option><-t><@1><main-pane-width><50%>"));
         assert!(calls.contains("<select-layout><-t><@1><main-vertical>"));
         assert!(calls.contains("<set-option><-p><-t><%1><@agent><worker>"));

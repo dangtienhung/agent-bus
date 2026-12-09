@@ -96,6 +96,7 @@ pub struct Agent {
     pub status: AgentStatus,
     pub current_task: Option<i64>,
     pub last_output: Option<String>,
+    pub launched_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -176,6 +177,7 @@ CREATE TABLE IF NOT EXISTS agents (
   status TEXT NOT NULL DEFAULT 'busy',
   current_task INTEGER,
   last_output TEXT,
+  launched_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -207,7 +209,10 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_msg_to ON messages(to_agent, delivered_at, read_at);
 "#;
-const COLUMNS_ADDED: &[(&str, &str, &str)] = &[("tasks", "review_tree", "TEXT")];
+const COLUMNS_ADDED: &[(&str, &str, &str)] = &[
+    ("tasks", "review_tree", "TEXT"),
+    ("agents", "launched_at", "TEXT"),
+];
 
 /// $AGENT_BUS_DIR or the error "AGENT_BUS_DIR is not set. Start agents through `agent-bus up`."
 pub fn bus_dir() -> anyhow::Result<PathBuf> {
@@ -372,7 +377,7 @@ pub fn update_task(db: &Db, id: i64, u: &TaskUpdate) -> anyhow::Result<()> {
 }
 pub fn post_message(db: &Db, m: &NewMessage) -> anyhow::Result<i64> {
     db.execute(
-        "INSERT INTO messages(from_agent, to_agent, kind, task_id, body) VALUES(?, ?, ?, ?, ?)",
+        "INSERT INTO messages(from_agent, to_agent, kind, task_id, body, created_at) VALUES(?, ?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))",
         params![m.from, m.to, m.kind, m.task_id, m.body],
     )?;
     Ok(db.last_insert_rowid())
@@ -423,6 +428,42 @@ pub fn has_message(db: &Db, to: &str, kind: &str, task_id: i64) -> anyhow::Resul
         .optional()?
         .is_some())
 }
+/// Missing launch times on old databases retain the once-per-task guard.
+pub fn has_message_since(
+    db: &Db,
+    to: &str,
+    kind: &str,
+    task_id: i64,
+    since: Option<&str>,
+) -> anyhow::Result<bool> {
+    let Some(since) = since else {
+        return has_message(db, to, kind, task_id);
+    };
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE to_agent = ? AND kind = ? AND task_id = ? AND julianday(created_at) >= julianday(?))",
+        params![to, kind, task_id, since], |row| row.get(0),
+    )?)
+}
+
+pub const DEFAULT_STARTUP_STALL_SEC: i64 = 90;
+
+/// Only assigned tasks can stall at startup; a restart resets the age.
+pub fn startup_stall_age(db: &Db, task_id: i64) -> anyhow::Result<Option<i64>> {
+    let threshold = get_meta(db, "startup_stall_sec")?
+        .map(|s| s.parse::<i64>())
+        .transpose()?
+        .unwrap_or(DEFAULT_STARTUP_STALL_SEC);
+    if threshold == 0 {
+        return Ok(None);
+    }
+    Ok(db.query_row(
+        "SELECT strftime('%s','now') - strftime('%s', MAX(t.created_at, COALESCE(a.launched_at, t.created_at))) AS age
+         FROM tasks t JOIN agents a ON a.name = t.worker
+         WHERE t.id = ? AND t.status = 'assigned' AND a.status != 'stopped' AND age > ?",
+        params![task_id, threshold], |row| row.get(0),
+    ).optional()?)
+}
+
 pub fn count_unread(db: &Db, to: &str, f: &UnreadFilter) -> anyhow::Result<i64> {
     let mut conditions = vec!["to_agent = ?".to_owned(), "read_at IS NULL".to_owned()];
     let mut values = vec![Value::Text(to.into())];
@@ -495,6 +536,7 @@ fn agent_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
         })?,
         current_task: row.get("current_task")?,
         last_output: row.get("last_output")?,
+        launched_at: row.get("launched_at")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -541,6 +583,145 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn migrate_adds_launched_at_to_old_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Connection::open(dir.path().join("bus.db")).unwrap();
+        old.execute_batch(&SCHEMA.replace("  launched_at TEXT,\n", ""))
+            .unwrap();
+        old.execute(
+            "INSERT INTO agents(name, role) VALUES('codex-1', 'worker')",
+            [],
+        )
+        .unwrap();
+        drop(old);
+        let db = open_db(dir.path()).unwrap();
+        assert!(get_agent(&db, "codex-1")
+            .unwrap()
+            .unwrap()
+            .launched_at
+            .is_none());
+        db.execute("UPDATE agents SET launched_at = datetime('now')", [])
+            .unwrap();
+        drop(db);
+        assert!(get_agent(&open_db(dir.path()).unwrap(), "codex-1")
+            .unwrap()
+            .unwrap()
+            .launched_at
+            .is_some());
+    }
+
+    #[test]
+    fn messages_since_are_scoped_to_task_kind_recipient_and_launch() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let id = post_message(
+            &db,
+            &NewMessage {
+                from: "codex-1",
+                to: "lead",
+                kind: "worker_stopped",
+                task_id: Some(4),
+                body: "stopped",
+            },
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE messages SET created_at = '2026-12-09 00:00:00.250' WHERE id = ?",
+            [id],
+        )
+        .unwrap();
+        for since in [
+            None,
+            Some("2026-12-09 00:00:00"),
+            Some("2026-12-09 00:00:00.250"),
+        ] {
+            assert!(has_message_since(&db, "lead", "worker_stopped", 4, since).unwrap());
+        }
+        assert!(!has_message_since(
+            &db,
+            "lead",
+            "worker_stopped",
+            4,
+            Some("2026-12-09 00:00:00.251")
+        )
+        .unwrap());
+        assert!(!has_message_since(&db, "other", "worker_stopped", 4, None).unwrap());
+        assert!(!has_message_since(&db, "lead", "worker_not_started", 4, None).unwrap());
+        assert!(!has_message_since(&db, "lead", "worker_stopped", 5, None).unwrap());
+    }
+
+    #[test]
+    fn startup_age_uses_later_creation_or_launch_and_respects_status_and_config() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute("INSERT INTO agents(name, role, launched_at) VALUES('codex-1', 'worker', datetime('now','-100 seconds'))", []).unwrap();
+        let id = create_task(
+            &db,
+            &NewTask {
+                title: "task",
+                brief: "brief",
+                worker: "codex-1",
+                base: "abc",
+            },
+        )
+        .unwrap();
+        assert_eq!(startup_stall_age(&db, id).unwrap(), None);
+        db.execute(
+            "UPDATE tasks SET created_at = datetime('now','-95 seconds')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(startup_stall_age(&db, id).unwrap(), Some(95));
+        db.execute(
+            "UPDATE agents SET launched_at = datetime('now','-92 seconds')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(startup_stall_age(&db, id).unwrap(), Some(92));
+        db.execute("UPDATE agents SET launched_at = datetime('now')", [])
+            .unwrap();
+        assert_eq!(startup_stall_age(&db, id).unwrap(), None);
+        db.execute("UPDATE agents SET launched_at = NULL", [])
+            .unwrap();
+        assert_eq!(startup_stall_age(&db, id).unwrap(), Some(95));
+        set_meta(&db, "startup_stall_sec", "95").unwrap();
+        assert_eq!(startup_stall_age(&db, id).unwrap(), None);
+        set_meta(&db, "startup_stall_sec", "0").unwrap();
+        assert_eq!(startup_stall_age(&db, id).unwrap(), None);
+        set_meta(&db, "startup_stall_sec", "1").unwrap();
+        for status in [
+            TaskStatus::InProgress,
+            TaskStatus::Done,
+            TaskStatus::ChangesRequested,
+            TaskStatus::Blocked,
+            TaskStatus::Merged,
+            TaskStatus::Cancelled,
+        ] {
+            update_task(
+                &db,
+                id,
+                &TaskUpdate {
+                    status: Some(status),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(startup_stall_age(&db, id).unwrap(), None);
+        }
+        update_task(
+            &db,
+            id,
+            &TaskUpdate {
+                status: Some(TaskStatus::Assigned),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        set_agent_status(&db, "codex-1", AgentStatus::Stopped).unwrap();
+        assert_eq!(startup_stall_age(&db, id).unwrap(), None);
+    }
+
     #[test]
     fn migrate_adds_review_tree_to_an_old_database() {
         let dir = tempfile::tempdir().unwrap();

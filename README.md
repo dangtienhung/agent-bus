@@ -219,6 +219,7 @@ Environment variables read by `agent-bus up`:
 | `AGENT_BUS_CODEX_STEER` | `1` | Type task updates, cancellations and lead messages into a busy worker's pane at once (Codex injects them into the running turn). `0` holds them until the turn ends |
 | `AGENT_BUS_ENTER_DELAY_MS` | `700` | Pause before Enter when typing into a pane. Raise it if a TUI swallows the Enter |
 | `AGENT_BUS_CHECK_CMD` | (none) | Same as `up --check`: shell command that must pass before `approve_task` merges |
+| `AGENT_BUS_STARTUP_STALL_SEC` | `90` | Warn once per launch when an assigned worker has not called `get_task`; `0` disables |
 | `AGENT_BUS_CHECK_TIMEOUT_SEC` | `600` | The check is killed (and the approval refused) after this many seconds |
 
 agent-bus **never edits your config files**. Everything is passed as launch flags:
@@ -232,7 +233,9 @@ The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in
 
 | Lead (Claude) | Worker (Codex) | Both |
 |---|---|---|
-| `delegate_task`, `wait_for_tasks`, `get_task_diff`, `request_changes`, `approve_task`, `amend_task`, `cancel_task`, `peek_worker`, `stop_worker` | `get_task`, `report_done`, `report_blocked` | `send_message`, `read_inbox`, `list_status` |
+| `delegate_task`, `wait_for_tasks`, `get_task_diff`, `request_changes`, `approve_task`, `amend_task`, `cancel_task`, `peek_worker`, `restart_worker`, `stop_worker` | `get_task`, `report_done`, `report_blocked` | `send_message`, `read_inbox`, `list_status` |
+
+`restart_worker` relaunches a stopped or stuck worker in its existing pane (or replaces a missing pane), keeping its task, branch, worktree and uncommitted changes. Optional `codex_args` updates the session arguments for every later worker launch; `""` clears them. Automatic delegation also revives stopped workers with no open task, a clean worktree and a branch merged into `HEAD`.
 
 ## Limitations
 

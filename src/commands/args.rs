@@ -14,6 +14,14 @@ pub fn opt(args: &[String], name: &str, def: Option<&str>) -> Option<String> {
 
 /// Error text is part of the CLI's user-facing contract; keep it stable.
 pub fn int_opt(args: &[String], name: &str, def: i64) -> anyhow::Result<i64> {
+    integer_opt(args, name, def, 1)
+}
+
+pub fn nonnegative_int_opt(args: &[String], name: &str, def: i64) -> anyhow::Result<i64> {
+    integer_opt(args, name, def, 0)
+}
+
+fn integer_opt(args: &[String], name: &str, def: i64, min: i64) -> anyhow::Result<i64> {
     let Some(raw) = opt(args, name, None) else {
         return Ok(def);
     };
@@ -34,12 +42,13 @@ pub fn int_opt(args: &[String], name: &str, def: i64) -> anyhow::Result<i64> {
     } else {
         trimmed.parse::<f64>().ok()
     };
-    if let Some(n) =
-        n.filter(|n| n.is_finite() && n.fract() == 0.0 && *n >= 1.0 && *n < 9223372036854775808.0)
-    {
+    if let Some(n) = n.filter(|n| {
+        n.is_finite() && n.fract() == 0.0 && *n >= min as f64 && *n < 9223372036854775808.0
+    }) {
         return Ok(n as i64);
     }
-    anyhow::bail!("{name} must be a positive integer (got '{raw}').")
+    let adjective = if min == 0 { "non-negative" } else { "positive" };
+    anyhow::bail!("{name} must be a {adjective} integer (got '{raw}').")
 }
 
 #[cfg(test)]

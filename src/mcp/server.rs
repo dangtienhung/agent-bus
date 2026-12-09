@@ -163,6 +163,7 @@ fn validate_input(schema: &Value, value: &Value, tool: &str) -> anyhow::Result<(
         "amend_task" => &["task_id", "note"],
         "cancel_task" => &["task_id", "reason"],
         "peek_worker" => &["worker", "lines"],
+        "restart_worker" => &["worker", "codex_args"],
         "stop_worker" => &["worker", "remove_worktree"],
         "report_done" => &["task_id", "summary"],
         "report_blocked" => &["task_id", "question"],

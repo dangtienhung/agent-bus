@@ -190,23 +190,148 @@ pub fn launch_worker(agent: &Agent) -> anyhow::Result<String> {
         .mode(0o755)
         .open(&file)?
         .write_all(script.as_bytes())?;
-    let target = target
-        .filter(|s| !s.is_empty())
-        .filter(|pane| c.tmux.pane_alive(Some(pane)))
-        .ok_or_else(|| {
-            anyhow::anyhow!("Cannot find the lead's pane. Start agents through `agent-bus up`.")
-        })?;
-    let pane = c.tmux.split(
-        &target,
-        worktree(agent)?,
-        &format!("bash {}", shq(&file.to_string_lossy())),
+    // Fractional UTC timestamps distinguish launches within the same second.
+    c.db().execute(
+        "UPDATE agents SET status = 'busy', launched_at = strftime('%Y-%m-%d %H:%M:%f','now'), updated_at = datetime('now') WHERE name = ?",
+        [&agent.name],
     )?;
+    let command = format!("bash {}", shq(&file.to_string_lossy()));
+    let launched = (|| {
+        if let Some(pane) = agent
+            .pane_id
+            .as_deref()
+            .filter(|pane| Some(*pane) != target.as_deref())
+            .filter(|pane| c.tmux.pane_owned_by(pane, &agent.name))
+        {
+            c.tmux.respawn(pane, worktree(agent)?, &command)?;
+            return Ok(pane.to_owned());
+        }
+        let target = target
+            .filter(|s| !s.is_empty())
+            .filter(|pane| c.tmux.pane_alive(Some(pane)))
+            .ok_or_else(|| {
+                anyhow::anyhow!("Cannot find the lead's pane. Start agents through `agent-bus up`.")
+            })?;
+        c.tmux.split(&target, worktree(agent)?, &command)
+    })();
+    let pane = match launched {
+        Ok(pane) => pane,
+        Err(error) => {
+            db::set_agent_status(&c.db(), &agent.name, AgentStatus::Stopped)?;
+            return Err(error);
+        }
+    };
     c.tmux.label(&pane, &agent.name);
     c.db().execute(
         "UPDATE agents SET pane_id = ?, updated_at = datetime('now') WHERE name = ?",
         params![pane, agent.name],
     )?;
     Ok(pane)
+}
+
+pub fn restart_worker(name: &str, codex_args: Option<&str>) -> anyhow::Result<String> {
+    let c = ctx()?;
+    let agent = db::get_agent(&c.db(), name)?
+        .filter(|a| a.role == "worker")
+        .ok_or_else(|| anyhow::anyhow!("No worker named '{name}'."))?;
+    anyhow::ensure!(
+        worktree(&agent)?.is_dir(),
+        "Worker '{name}' worktree is missing."
+    );
+    let task = {
+        let db = c.db();
+        if let Some(args) = codex_args {
+            db::set_meta(&db, "codex_args", args)?;
+        }
+        let task = agent
+            .current_task
+            .map(|id| db::get_task(&db, id))
+            .transpose()?
+            .flatten()
+            .filter(|t| OPEN_TASK_STATUSES.contains(&t.status));
+        if let Some(t) = &task {
+            db::update_task(
+                &db,
+                t.id,
+                &TaskUpdate {
+                    stall_nudges: Some(0),
+                    ..Default::default()
+                },
+            )?;
+        }
+        task
+    };
+    let pane = launch_worker(&agent)?;
+    Ok(format!(
+        "Restarted {name} in pane {pane} (same worktree, branch {}). {}",
+        agent.branch.as_deref().unwrap_or_default(),
+        task.map(|t| format!("It will pick up task #{}.", t.id))
+            .unwrap_or_else(|| "It has no task.".into())
+    ))
+}
+
+/// Stopped workers may be refreshed only when no work would be lost.
+pub fn revivable(a: &Agent) -> bool {
+    let check = || -> anyhow::Result<bool> {
+        if a.role != "worker" || a.status != AgentStatus::Stopped || !worktree(a)?.is_dir() {
+            return Ok(false);
+        }
+        let c = ctx()?;
+        if let Some(id) = a.current_task {
+            if db::get_task(&c.db(), id)?.is_some_and(|t| OPEN_TASK_STATUSES.contains(&t.status)) {
+                return Ok(false);
+            }
+        }
+        Ok(git::is_clean(worktree(a)?)?
+            && git::is_merged_into_head(&c.root, a.branch.as_deref().unwrap_or_default()))
+    };
+    check().unwrap_or(false)
+}
+
+/// Keep useful final lines without blank terminal padding or oversized output.
+fn pane_tail(captured: &str) -> String {
+    let lines: Vec<_> = captured.trim_end().lines().rev().take(15).collect();
+    let tail = lines.into_iter().rev().collect::<Vec<_>>().join("\n");
+    tail.chars()
+        .rev()
+        .take(1500)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+pub fn report_worker_not_started(task: &db::Task) -> anyhow::Result<bool> {
+    let c = ctx()?;
+    let db = c.db();
+    let Some(age) = db::startup_stall_age(&db, task.id)? else {
+        return Ok(false);
+    };
+    let Some(agent) = db::get_agent(&db, &task.worker)? else {
+        return Ok(false);
+    };
+    if !c.tmux.pane_alive(agent.pane_id.as_deref())
+        || db::has_message_since(
+            &db,
+            LEAD,
+            "worker_not_started",
+            task.id,
+            agent.launched_at.as_deref(),
+        )?
+    {
+        return Ok(false);
+    }
+    let tail = agent
+        .pane_id
+        .as_deref()
+        .and_then(|pane| c.tmux.capture(pane, 40).ok())
+        .map(|text| pane_tail(&text))
+        .unwrap_or_else(|| "(pane could not be read)".into());
+    db::post_message(&db, &NewMessage {
+        from: &agent.name, to: LEAD, kind: "worker_not_started", task_id: Some(task.id),
+        body: &format!("{} has not picked up task #{} after {age}s. It may be waiting at a login, trust or update prompt. Last lines of its pane:\n{tail}\nFix it in the pane, or fix the config and call restart_worker (codex_args can be changed there).", agent.name, task.id),
+    })?;
+    Ok(true)
 }
 
 pub fn reusable(a: &Agent) -> Reuse {
@@ -265,13 +390,19 @@ pub fn report_worker_stopped(name: &str) -> anyhow::Result<bool> {
         return Ok(false);
     };
     if !WORKING_TASK_STATUSES.contains(&task.status)
-        || db::has_message(&db, LEAD, "worker_stopped", task.id)?
+        || db::has_message_since(
+            &db,
+            LEAD,
+            "worker_stopped",
+            task.id,
+            agent.launched_at.as_deref(),
+        )?
     {
         return Ok(false);
     }
     db::post_message(&db, &NewMessage {
         from: name, to: LEAD, kind: "worker_stopped", task_id: Some(task.id),
-        body: &format!("{name} stopped while task #{} was {}. Use cancel_task, then delegate the work again.", task.id, task.status.as_str()),
+        body: &format!("{name} stopped while task #{} was {}. Check its pane (peek_worker), fix the cause, then restart_worker to relaunch it on the same task; or cancel_task and delegate again.", task.id, task.status.as_str()),
     })?;
     Ok(true)
 }
@@ -337,10 +468,48 @@ mod tests {
             status: AgentStatus::Busy,
             current_task: None,
             last_output: None,
+            launched_at: None,
             created_at: String::new(),
             updated_at: String::new(),
         }
     }
+    #[test]
+    fn pane_tail_trims_padding_limits_lines_and_preserves_unicode() {
+        let text = (1..=20).map(|n| format!("line {n}\n")).collect::<String>() + "\n  \n";
+        assert_eq!(
+            pane_tail(&text),
+            (6..=20)
+                .map(|n| format!("line {n}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert_eq!(pane_tail("\n \n"), "");
+        assert_eq!(pane_tail("first\n\nlast\n\n"), "first\n\nlast");
+        assert_eq!(pane_tail(&"界".repeat(2000)), "界".repeat(1500));
+    }
+
+    #[test]
+    fn regenerating_worker_script_uses_current_codex_args() {
+        let generate = |args| {
+            worker_script(
+                &agent(),
+                Path::new("/bus"),
+                "/bin/agent-bus",
+                "/bin/codex",
+                args,
+                "/bin",
+                true,
+            )
+            .unwrap()
+        };
+        let original = generate("--old-profile");
+        let updated = generate("-p cx");
+        assert!(original.contains("--old-profile"));
+        assert!(updated.contains("-p cx"));
+        assert!(!updated.contains("--old-profile"));
+        assert!(!generate("").contains("-p cx"));
+    }
+
     #[test]
     fn codex_overrides_use_only_the_binary() {
         let overrides = codex_overrides(

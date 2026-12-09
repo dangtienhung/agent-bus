@@ -91,7 +91,7 @@ pub struct DelegateTask {
 
 pub const DELEGATE_TASK_DESCRIPTION: &str =
     "Assign a self-contained task to a Codex worker. Omit `worker` to reuse an \
-    idle worker or spawn a new one (new tmux pane + git worktree). The worker \
+    idle worker, revive a stopped clean worker or spawn a new one (new tmux pane + git worktree). The worker \
     cannot see your conversation: include goal, files, constraints, acceptance \
     criteria and how to test.";
 
@@ -222,6 +222,17 @@ pub struct SendMessage {
 
 pub const SEND_MESSAGE_DESCRIPTION: &str =
     "Send a chat message to another agent ('lead' or a worker name such as codex-1).";
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RestartWorker {
+    pub worker: String,
+    #[serde(default)]
+    #[schemars(with = "String")]
+    pub codex_args: Option<String>,
+}
+
+pub const RESTART_WORKER_DESCRIPTION: &str =
+    "Relaunch a worker in the same pane when available, keeping its worktree, branch, changes and open task. Optional codex_args updates the session config for every later worker launch; an empty string clears extra arguments.";
 
 #[derive(Deserialize, JsonSchema)]
 pub struct StopWorker {
