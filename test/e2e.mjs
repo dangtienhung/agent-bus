@@ -10,10 +10,12 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const CLI = path.resolve(here, "../dist/cli.js");
-/** Binary under test. Unset: the Node build (dist/cli.js). Set AGENT_BUS_BIN to test another build, e.g. the Rust one. */
-const BIN = process.env.AGENT_BUS_BIN ? path.resolve(process.env.AGENT_BUS_BIN) : null;
-const CMD = BIN ? [BIN] : [process.execPath, CLI];
+/** Binary under test. Set AGENT_BUS_BIN to override the release build. */
+const BIN = path.resolve(process.env.AGENT_BUS_BIN || path.join(here, "../target/release/agent-bus"));
+if (!fs.existsSync(BIN)) {
+  console.error(`Binary not found: ${BIN}. Run \`cargo build --release\` or set AGENT_BUS_BIN.`);
+  process.exit(1);
+}
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bus-e2e-"));
 const repo = path.join(tmp, "repo");
 const bin = path.join(tmp, "bin");
@@ -64,13 +66,13 @@ async function waitFor(fn, what, ms = 8000) {
   }
 }
 const busDir = path.join(repo, ".agent-bus");
-const cli = (...a) => spawnSync(CMD[0], [...CMD.slice(1), ...a], { cwd: repo, env: { ...env, AGENT_BUS_DIR: busDir }, encoding: "utf8" });
+const cli = (...a) => spawnSync(BIN, a, { cwd: repo, env: { ...env, AGENT_BUS_DIR: busDir }, encoding: "utf8" });
 
 async function client(name) {
   const c = new Client({ name: `test-${name}`, version: "0" });
   clients.push(c);
   await c.connect(
-    new StdioClientTransport({ command: CMD[0], args: [...CMD.slice(1), "mcp"], env: { ...env, AGENT_NAME: name, AGENT_BUS_DIR: busDir }, stderr: "inherit" }),
+    new StdioClientTransport({ command: BIN, args: ["mcp"], env: { ...env, AGENT_NAME: name, AGENT_BUS_DIR: busDir }, stderr: "inherit" }),
   );
   return c;
 }
@@ -118,7 +120,7 @@ try {
   assert.match(leadArgs, /--dangerously-skip-permissions/);
   assert.match(leadArgs, /first runs the project check/);
   assert.match(upOut.stdout, /without permission prompts/);
-  assert.equal(db().meta.find((m) => m.key === "cli").value, BIN ?? CLI, "meta.cli must point at the binary under test");
+  assert.equal(db().meta.find((m) => m.key === "cli").value, BIN, "meta.cli must point at the binary under test");
   console.log(`  lead pane ${lead.pane_id}, claude got --mcp-config/--settings/--append-system-prompt ✓`);
 
   const L = await client("lead");

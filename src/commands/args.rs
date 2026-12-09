@@ -12,7 +12,7 @@ pub fn opt(args: &[String], name: &str, def: Option<&str>) -> Option<String> {
         .or_else(|| def.map(str::to_owned))
 }
 
-/// Error text matches intOpt in the TypeScript CLI.
+/// Error text is part of the CLI's user-facing contract; keep it stable.
 pub fn int_opt(args: &[String], name: &str, def: i64) -> anyhow::Result<i64> {
     let Some(raw) = opt(args, name, None) else {
         return Ok(def);
