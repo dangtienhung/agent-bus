@@ -17,7 +17,8 @@ labels: bug
 
 - agent-bus version (`agent-bus --version`):
 - OS:
-- Node.js (`node --version`):
+- Rust (`rustc --version`, if built from source):
+- Node.js (`node --version`, for e2e tests or the demo):
 - tmux (`tmux -V`):
 - Claude Code (`claude --version`):
 - Codex (`codex --version`):

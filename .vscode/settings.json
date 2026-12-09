@@ -4,13 +4,11 @@
     "**/.agent-bus/**": true,
     "**/.claude/worktrees/**": true,
     "**/target/**": true,
-    "**/node_modules/**": true,
-    "**/dist/**": true
+    "**/node_modules/**": true
   },
   "search.exclude": {
     "**/.agent-bus/**": true,
     "**/.claude/worktrees/**": true,
-    "**/target/**": true,
-    "**/dist/**": true
+    "**/target/**": true
   }
 }

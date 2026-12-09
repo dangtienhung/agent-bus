@@ -1,6 +1,6 @@
 node_modules/
-dist/
 .agent-bus/
 *.log
 *.tgz
 .DS_Store
+target/

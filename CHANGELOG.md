@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Rewritten in Rust as a single binary; install with `cargo install --git https://github.com/dangtienhung/agent-bus`. Node.js is needed only for the acceptance tests and optional JavaScript demo.
 - `wait_for_tasks` defaults to a 110 s timeout (was 600 s), so what the user types while the lead waits reaches it within about two minutes.
 - **`get_task_diff` uses far fewer tokens on large changes.** It lists changed files with line counts and only includes the patch when it is small (≤ 12,000 characters); otherwise the lead asks for specific `files`. After `request_changes`, it shows only what changed since the lead's last review (`scope: "full"` for everything).
 - `get_task_diff` no longer modifies the worker's git index (it used `git add --intent-to-add`); it diffs snapshots built in a temporary index.
@@ -14,7 +15,6 @@ All notable changes to this project are documented here. The format follows [Kee
 - `stop_worker` cancels the worker's open task, so `wait_for_tasks` no longer keeps reporting it.
 - All user-facing text, comments and docs are now in English.
 - Source split into `commands/`, `core/`, `mcp/`, `hooks/`, `prompts/` and `infra/`.
-- Requires Node.js ≥ 22 (needed by `better-sqlite3` 13).
 
 ### Added
 
@@ -26,7 +26,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - `amend_task` lead tool: adds requirements to a running task. `get_task` shows the updates after the brief, and `report_done` is refused until the worker has read them. The lead prompt says when to amend, fold into review feedback, or cancel and re-delegate.
 - `cancel_task` lead tool: frees the worker, discards its uncommitted changes and tells it to stop.
 - The lead is told (once) when a worker exits or its pane disappears mid-task.
-- Unit tests (`npm run test:unit`).
+- Rust unit and integration tests (`cargo test`).
 - Lightweight schema migration: columns added in later versions are created in an existing `bus.db`.
 - `agent-bus --version`.
 - `--max-workers` and `--max-rounds` reject values that are not positive integers.

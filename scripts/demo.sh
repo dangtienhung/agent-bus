@@ -36,7 +36,8 @@ die() { printf '\033[31m✘ %s\033[0m\n' "$*" >&2; exit 1; }
 say "▶ Checking requirements"
 command -v node >/dev/null || die "Node.js is not installed (need 22 or later)."
 major="$(node -p 'process.versions.node.split(".")[0]')"
-((major >= 22)) || die "Node.js $(node --version) is too old: agent-bus needs 22 or later."
+((major >= 22)) || die "Node.js $(node --version) is too old: the sample project needs 22 or later."
+command -v cargo >/dev/null || die "Rust is not installed. Install the Rust toolchain from https://rustup.rs/."
 command -v git >/dev/null || die "git is not installed."
 command -v tmux >/dev/null || die "tmux is not installed (macOS: brew install tmux, Debian/Ubuntu: apt install tmux)."
 
@@ -56,7 +57,7 @@ if [[ -z "${AGENT_BUS_CLAUDE_BIN:-}" ]]; then
   export AGENT_BUS_CLAUDE_BIN="$claude_bin"
 fi
 if [[ -z "${AGENT_BUS_CODEX_BIN:-}" ]]; then
-  command -v codex >/dev/null || die "Codex CLI not found: npm i -g @openai/codex, then codex login (or set AGENT_BUS_CODEX_BIN)."
+  command -v codex >/dev/null || die "Codex CLI not found. Install Codex, then codex login (or set AGENT_BUS_CODEX_BIN)."
 fi
 echo "  node $(node --version), $(git --version), $(tmux -V)"
 echo "  claude: $AGENT_BUS_CLAUDE_BIN"
@@ -65,9 +66,8 @@ echo "  codex:  ${AGENT_BUS_CODEX_BIN:-$(command -v codex)}"
 # ── Build agent-bus
 say "▶ Building agent-bus"
 cd "$here"
-[[ -d node_modules ]] || npm install --no-audit --no-fund
-npm run build --silent >/dev/null
-cli="$here/dist/cli.js"
+cargo build --release
+cli="$here/target/release/agent-bus"
 
 # ── Sample repo
 marker=".git/agent-bus-demo"
@@ -76,7 +76,7 @@ if [[ -e "$dir" && ! -e "$dir/$marker" ]] && [[ -n "$(ls -A "$dir" 2>/dev/null)"
 fi
 if ((reset)) && [[ -e "$dir/$marker" ]]; then
   say "▶ Removing the old sample repo"
-  (cd "$dir" && node "$cli" down --remove-worktrees >/dev/null 2>&1) || true
+  (cd "$dir" && "$cli" down --remove-worktrees >/dev/null 2>&1) || true
   rm -rf "$dir"
 fi
 
@@ -143,11 +143,11 @@ cat <<'EOF'
       slugify(s) to src/strings.js, each with tests. Split the work between 2 workers.
 
   - Before each merge, `npm test` runs in the worker's worktree (--check).
-  - Watch from another terminal:  cd DIR && node CLI status
-  - Detach: Ctrl-b d.  Stop everything: cd DIR && node CLI down --remove-worktrees
+  - Watch from another terminal:  cd DIR && CLI status
+  - Detach: Ctrl-b d.  Stop everything: cd DIR && CLI down --remove-worktrees
   - Start over: npm run demo -- --reset
 
 EOF
 echo "  (DIR = $dir, CLI = $cli)"
 echo
-exec node "$cli" up "${up_args[@]}"
+exec "$cli" up "${up_args[@]}"

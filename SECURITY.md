@@ -16,6 +16,6 @@ Please do not open a public issue for security problems. Use GitHub's private vu
 
 - what an attacker can do, and under which conditions;
 - steps to reproduce;
-- the agent-bus, Node.js, Claude Code and Codex versions involved.
+- the agent-bus, Claude Code and Codex versions involved (and the Rust toolchain version for source builds).
 
 You should get a first answer within a week.
