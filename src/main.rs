@@ -7,6 +7,7 @@ pub mod prompts;
 
 use crate::core::db::DEFAULT_STARTUP_STALL_SEC;
 use crate::core::workers::DEFAULT_TASK_BUDGET_MIN;
+use commands::run::DEFAULT_RUN_BUDGET_MIN;
 use commands::up::{
     BYPASS_CLAUDE_ARGS, BYPASS_CODEX_ARGS, DEFAULT_CHECK_TIMEOUT_SEC, SAFE_CODEX_ARGS,
 };
@@ -25,6 +26,12 @@ Usage (run inside your project's git repository):
         Agents run without permission prompts or sandbox unless --safe is given.
         --check CMD: shell command run in the worker's worktree before a task is merged (e.g. "npm test");
         the merge is refused when it fails.
+  agent-bus run "<goal>" [up options] [--run-budget-min N] [--pr]
+  agent-bus run --spec FILE [up options] [--run-budget-min N] [--pr]
+        Pursue one goal unattended; --run-budget-min defaults to {DEFAULT_RUN_BUDGET_MIN} minutes (0 disables).
+        --pr: require a clean tree, work on a new run branch, then open one pull request.
+  agent-bus run --resume [up options]
+        Resume the saved goal and progress, or attach if its session is running.
   agent-bus status [--line | --reviews [N] | --progress]
         Show agents and tasks, a compact worker status line, or the last N review decisions (default 10).
   agent-bus view [lead|workers]
@@ -35,7 +42,7 @@ Usage (run inside your project's git repository):
         Install the bundled worker-codex skill for Claude Code; --force replaces an existing install.
   agent-bus --version
 
-Environment (read by `up`):
+Environment (read by `up` and `run`):
   AGENT_BUS_SAFE_MODE=1     same as --safe
   AGENT_BUS_LAYOUT          background (default) or split; same as --layout
   AGENT_BUS_CODEX_BIN       default: codex
@@ -48,6 +55,7 @@ Environment (read by `up`):
   AGENT_BUS_CHECK_CMD       same as --check
   AGENT_BUS_STARTUP_STALL_SEC  default: {DEFAULT_STARTUP_STALL_SEC}, warn when a worker has not picked up its task; 0 disables
   AGENT_BUS_TASK_BUDGET_MIN  default: {DEFAULT_TASK_BUDGET_MIN}, warn once when a task exceeds this many minutes; same as --task-budget-min; 0 disables
+  AGENT_BUS_RUN_BUDGET_MIN   default: {DEFAULT_RUN_BUDGET_MIN}, run budget in minutes; same as --run-budget-min; 0 disables
   AGENT_BUS_CHECK_TIMEOUT_SEC  default: {DEFAULT_CHECK_TIMEOUT_SEC}, the check command is killed after this
 
 Internal commands: mcp, hook <codex-notify|claude-stop|claude-busy>, register-lead, mark-stopped <name>"#,
@@ -60,6 +68,7 @@ async fn dispatch(args: &[String]) -> anyhow::Result<()> {
     let rest = args.get(1..).unwrap_or_default();
     match cmd {
         Some("up") => commands::up::up(rest),
+        Some("run") => commands::run::run(rest),
         Some("status") if commands::args::flag(rest, "--line") => {
             commands::status::status_line();
             Ok(())
@@ -171,6 +180,12 @@ mod tests {
         let help = help();
         for name in [
             "up",
+            "run",
+            "--spec",
+            "--resume",
+            "--pr",
+            "--run-budget-min",
+            "AGENT_BUS_RUN_BUDGET_MIN",
             "status",
             "--reviews",
             "--progress",
