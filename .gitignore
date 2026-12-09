@@ -1,6 +1,4 @@
-node_modules/
 .agent-bus/
 *.log
-*.tgz
 .DS_Store
 target/
