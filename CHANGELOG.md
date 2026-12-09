@@ -4,21 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
-### Changed
-
-- End-to-end test ported to Rust (`tests/e2e.rs`); Node.js is no longer needed for development, and the demo sample is a Rust crate.
-- Rewritten in Rust as a single binary; install with `cargo install --git https://github.com/dangtienhung/agent-bus`.
-- `wait_for_tasks` defaults to a 110 s timeout (was 600 s), so what the user types while the lead waits reaches it within about two minutes.
-- **`get_task_diff` uses far fewer tokens on large changes.** It lists changed files with line counts and only includes the patch when it is small (≤ 12,000 characters); otherwise the lead asks for specific `files`. After `request_changes`, it shows only what changed since the lead's last review (`scope: "full"` for everything).
-- `get_task_diff` no longer modifies the worker's git index (it used `git add --intent-to-add`); it diffs snapshots built in a temporary index.
-- **Agents run without permission prompts by default:** Claude with `--dangerously-skip-permissions`, Codex with `--dangerously-bypass-approvals-and-sandbox`. Use `agent-bus up --safe` (or `AGENT_BUS_SAFE_MODE=1`) for the previous behaviour.
-- `wait_for_tasks` only returns on new events. Previously a task waiting for review made every later call return at once, so the lead could not wait for its other tasks.
-- `stop_worker` cancels the worker's open task, so `wait_for_tasks` no longer keeps reporting it.
-- All user-facing text, comments and docs are now in English.
-- Source split into `commands/`, `core/`, `mcp/`, `hooks/`, `prompts/` and `infra/`.
-
 ### Added
 
+- `agent-bus install-skill` installs the bundled `/worker-codex` skill; `--force` updates it or replaces an old symlink install.
+- Prebuilt binaries via the shell installer, Homebrew and npm, built by dist on tagged releases.
 - `worker-codex` Claude Code skill (`skills/worker-codex`): the full delegate-review-merge workflow, so the lead hands code changes to Codex instead of writing them. The lead prompt now says code changes go to workers and asks the lead to say why when it does a request itself.
 - `bash scripts/demo.sh`: builds agent-bus, creates a sample repo and opens a session on it, to try the tool with real agents.
 - **Workers get task updates mid-turn.** `amend_task`, `cancel_task` and lead messages are typed into a busy worker's pane at once; Codex injects them into the turn it is running instead of the worker finishing the old version first. `AGENT_BUS_CODEX_STEER=0` restores the old behaviour.
@@ -31,6 +20,19 @@ All notable changes to this project are documented here. The format follows [Kee
 - Lightweight schema migration: columns added in later versions are created in an existing `bus.db`.
 - `agent-bus --version`.
 - `--max-workers` and `--max-rounds` reject values that are not positive integers.
+
+### Changed
+
+- End-to-end test ported to Rust (`tests/e2e.rs`); Node.js is no longer needed for development, and the demo sample is a Rust crate.
+- Rewritten in Rust as a single binary; install with `cargo install --git https://github.com/dangtienhung/agent-bus`.
+- `wait_for_tasks` defaults to a 110 s timeout (was 600 s), so what the user types while the lead waits reaches it within about two minutes.
+- **`get_task_diff` uses far fewer tokens on large changes.** It lists changed files with line counts and only includes the patch when it is small (≤ 12,000 characters); otherwise the lead asks for specific `files`. After `request_changes`, it shows only what changed since the lead's last review (`scope: "full"` for everything).
+- `get_task_diff` no longer modifies the worker's git index (it used `git add --intent-to-add`); it diffs snapshots built in a temporary index.
+- **Agents run without permission prompts by default:** Claude with `--dangerously-skip-permissions`, Codex with `--dangerously-bypass-approvals-and-sandbox`. Use `agent-bus up --safe` (or `AGENT_BUS_SAFE_MODE=1`) for the previous behaviour.
+- `wait_for_tasks` only returns on new events. Previously a task waiting for review made every later call return at once, so the lead could not wait for its other tasks.
+- `stop_worker` cancels the worker's open task, so `wait_for_tasks` no longer keeps reporting it.
+- All user-facing text, comments and docs are now in English.
+- Source split into `commands/`, `core/`, `mcp/`, `hooks/`, `prompts/` and `infra/`.
 
 ### Fixed
 

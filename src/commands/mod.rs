@@ -1,5 +1,6 @@
 pub mod args;
 pub mod down;
+pub mod install_skill;
 pub mod internal;
 pub mod status;
 pub mod up;

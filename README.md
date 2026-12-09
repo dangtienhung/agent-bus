@@ -15,7 +15,6 @@ Have these prerequisites installed before starting:
 
 ```text
 tmux
-Rust toolchain (cargo; to build/install agent-bus)
 git >= 2.38
 Claude Code CLI (claude), signed in
 Codex CLI (codex), signed in
@@ -23,10 +22,39 @@ Codex CLI (codex), signed in
 
 Install Codex using its [installation instructions](https://github.com/openai/codex#installation), then sign in with `codex login`.
 
-Install agent-bus:
+Install agent-bus using one of these methods:
+
+Shell installer (macOS/Linux):
 
 ```bash
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/dangtienhung/agent-bus/releases/latest/download/agent-bus-installer.sh | sh
+```
+
+Homebrew:
+
+```bash
+brew install dangtienhung/tap/agent-bus
+```
+
+npm:
+
+```bash
+npm install -g agent-bus
+```
+
+Build from source with the [Rust toolchain](https://rustup.rs/):
+
+```bash
+cargo install --locked agent-bus
+# Or install from git:
 cargo install --git https://github.com/dangtienhung/agent-bus
+```
+
+`npx agent-bus up` works for a quick try, but a global install is recommended. agent-bus writes its binary's absolute path into session scripts (`run/*.sh`), `claude-mcp.json` and hooks. npx's cache path can be cleaned or change between versions, breaking a running session.
+
+Check the installed version:
+
+```bash
 agent-bus --version
 ```
 
@@ -34,12 +62,16 @@ agent-bus --version
 
 The lead's system prompt already tells Claude to delegate code changes. The `worker-codex` skill spells out the workflow: investigate, split, brief, review and merge. Once installed, Claude follows it whenever you ask for a code change in an agent-bus session, or when you type `/worker-codex <request>`.
 
-Install it once for your user from a clone of the repository:
+Install it once for your user:
 
 ```bash
-git clone https://github.com/dangtienhung/agent-bus.git
-cd agent-bus
-mkdir -p ~/.claude/skills && ln -s "$PWD/skills/worker-codex" ~/.claude/skills/worker-codex
+agent-bus install-skill
+```
+
+This installs to `~/.claude/skills/worker-codex/`, or under `CLAUDE_CONFIG_DIR` when set. After upgrading agent-bus, or to replace an old symlink install, run:
+
+```bash
+agent-bus install-skill --force
 ```
 
 In a Claude session without agent-bus, the skill only tells you to run `agent-bus up`.
@@ -49,7 +81,6 @@ In a Claude session without agent-bus, the skill only tells you to run `agent-bu
 | Dependency | Purpose | Install |
 |---|---|---|
 | tmux | Live terminal panes for the lead and workers | `brew install tmux` / `apt install tmux` |
-| Rust toolchain | Build and install the single binary | [rustup.rs](https://rustup.rs/) |
 | git ≥ 2.38 | Isolated worktrees, conflict checks and merges | `brew install git` / `apt install git` |
 | Claude Code | Lead agent for planning, delegation and review | [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code), signed in |
 | Codex CLI | Coding workers | [Install Codex](https://github.com/openai/codex#installation), then `codex login`; tested with Codex 0.174 |

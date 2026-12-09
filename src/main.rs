@@ -30,6 +30,8 @@ Usage (run inside your project's git repository):
         Select and attach to a window (default: workers).
   agent-bus down [--remove-worktrees]
         Close the tmux session (optionally remove worker worktrees and merged branches).
+  agent-bus install-skill [--force]
+        Install the bundled worker-codex skill for Claude Code; --force replaces an existing install.
   agent-bus --version
 
 Environment (read by `up`):
@@ -63,6 +65,7 @@ async fn dispatch(args: &[String]) -> anyhow::Result<()> {
         Some("status") => commands::status::status(),
         Some("view") => commands::view::view(rest),
         Some("down") => commands::down::down(rest),
+        Some("install-skill") => commands::install_skill::install_skill(rest),
         Some("mcp") => mcp::server::run_mcp().await,
         Some("hook") => commands::internal::hook(rest).await,
         Some("register-lead") => commands::internal::register_lead(rest),
@@ -169,6 +172,7 @@ mod tests {
             "status",
             "view",
             "down",
+            "install-skill",
             "mcp",
             "hook",
             "codex-notify",
