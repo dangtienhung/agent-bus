@@ -24,7 +24,7 @@ REAL_CODEX=$(command -v codex) cargo test --test e2e  # also validate generated 
 
 ## Layout
 
-`src/main.rs` is the binary entry (dispatch, help and error handling); `Cargo.toml` supplies its version. `commands/` (up, status, down, internal hook/register-lead/mark-stopped), `mcp/` (server + lead/worker/shared tools), `hooks/` (Codex notify, Claude Stop/UserPromptSubmit) depend on `core/` (db, context, delivery, workers, tasks), which depends on `infra/` (git, tmux, shell). `prompts/` is text only. Keep dependencies pointing that way.
+`src/main.rs` is the binary entry (dispatch, help and error handling); `Cargo.toml` supplies its version. `commands/` (up, status, down, install-skill, internal hook/register-lead/mark-stopped; install-skill embeds `skills/worker-codex/SKILL.md` with `include_str!`), `mcp/` (server + lead/worker/shared tools), `hooks/` (Codex notify, Claude Stop/UserPromptSubmit) depend on `core/` (db, context, delivery, workers, tasks), which depends on `infra/` (git, tmux, shell). `prompts/` is text only. Keep dependencies pointing that way.
 
 ## Architecture: things that span several files
 
