@@ -1,4 +1,5 @@
 use super::{
+    lead_tools::CHECK_OUTPUT_CHARS,
     params::*,
     result::{fail, nullable, require_task, safe, text},
     server::BusServer,
@@ -9,9 +10,14 @@ use crate::{
         db::*,
         delivery::{deliver, LEAD},
     },
+    infra::shell::{run_shell, ShellOptions},
     prompts::worker::WORKER_RULES,
 };
-use rmcp::{handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router};
+use rmcp::{
+    handler::server::wrapper::Parameters, model::CallToolResult, service::RequestContext, tool,
+    tool_router, RoleServer,
+};
+use std::{path::Path, time::Instant};
 
 #[tool_router(router = worker_router, vis = "pub(super)")]
 impl BusServer {
@@ -49,7 +55,11 @@ impl BusServer {
     }
 
     #[tool(description = REPORT_DONE_DESCRIPTION)]
-    async fn report_done(&self, Parameters(a): Parameters<ReportDone>) -> CallToolResult {
+    async fn report_done(
+        &self,
+        Parameters(a): Parameters<ReportDone>,
+        call: RequestContext<RoleServer>,
+    ) -> CallToolResult {
         safe(async {
             let c = ctx()?;
             let t = require_task(a.task_id)?;
@@ -63,12 +73,56 @@ impl BusServer {
                         working. Call get_task to read them, apply them, then call report_done \
                         again.", t.id)));
                 }
-                update_task(&db, t.id, &TaskUpdate { status: Some(TaskStatus::Done), summary: Some(Some(a.summary.clone())), ..Default::default() })?;
-                post_message(&db, &NewMessage { from: &self.me, to: LEAD, kind: "task_done", task_id: Some(t.id), body: &a.summary })?;
+            }
+            let mut checked = String::new();
+            if !c.check_cmd.is_empty() {
+                let worker = get_agent(&c.db(), &self.me)?
+                    .ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", self.me))?;
+                let worktree = worker.worktree.as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", self.me))?;
+                let timeout = c.check_timeout_sec.min(270);
+                let start = Instant::now();
+                let r = run_shell(&c.check_cmd, ShellOptions {
+                    cwd: Path::new(worktree),
+                    env: vec![("PATH".into(), c.path_env.clone())],
+                    timeout_ms: timeout * 1000,
+                    cancel: Some(call.ct.clone()),
+                    keep_chars: CHECK_OUTPUT_CHARS,
+                }).await;
+                if r.cancelled || call.ct.is_cancelled() {
+                    return Ok(fail("report_done was cancelled while the check was running. The task was not marked done."));
+                }
+                if r.timed_out {
+                    checked = format!("Bus check `{}` did not finish within {timeout} s at report_done; it runs again at approve_task.", c.check_cmd);
+                } else if !r.ok {
+                    let output = r.output.trim();
+                    return Ok(fail(format!(
+                        "Not reported: the check `{}` failed (exit code {}) in {}. The task was not marked done.\nLast output:\n{}\n\nFix it and call report_done again.",
+                        c.check_cmd, r.code.map(|code| code.to_string()).unwrap_or_else(|| "null".into()),
+                        worktree, if output.is_empty() { "(none)" } else { output }
+                    )));
+                } else {
+                    checked = format!("Bus check `{}` passed in {} s.", c.check_cmd, start.elapsed().as_secs());
+                }
+            }
+            let mut summary = format!("{}\n\n## Verification\n{}", a.summary, a.verification);
+            if !checked.is_empty() { summary.push_str(&format!("\n\n{checked}")); }
+            {
+                let db = c.db();
+                // The lead can cancel the task or amend it while the check is running.
+                let current = get_task(&db, t.id)?.ok_or_else(|| anyhow::anyhow!("No task #{}.", t.id))?;
+                if !WORKING_TASK_STATUSES.contains(&current.status) {
+                    return Ok(fail(format!("Task #{} is {}.", t.id, current.status.as_str())));
+                }
+                if count_unread(&db, &self.me, &UnreadFilter { kind: Some("task_amended"), task_id: Some(t.id), ..Default::default() })? > 0 {
+                    return Ok(fail("Not reported: the lead updated the task while the check was running. Call get_task to read the updates, apply them, then call report_done again."));
+                }
+                update_task(&db, t.id, &TaskUpdate { status: Some(TaskStatus::Done), summary: Some(Some(summary.clone())), ..Default::default() })?;
+                post_message(&db, &NewMessage { from: &self.me, to: LEAD, kind: "task_done", task_id: Some(t.id), body: &summary })?;
             }
             deliver(LEAD).await?;
-            Ok(text("The lead has been told. Stop and wait: the lead will review and may send \
-                feedback through [agent-bus]."))
+            Ok(text(format!("The lead has been told. Stop and wait: the lead will review and may send \
+                feedback through [agent-bus].{}", if checked.is_empty() { String::new() } else { format!("\n\n{checked}") })))
         }).await
     }
 
