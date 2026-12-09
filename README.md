@@ -39,8 +39,10 @@ brew install dangtienhung/tap/agent-bus
 npm:
 
 ```bash
-npm install -g agent-bus
+npm install -g harness-agent-bus
 ```
+
+The installed command is `agent-bus`.
 
 Build from source with the [Rust toolchain](https://rustup.rs/):
 
@@ -50,7 +52,7 @@ cargo install --locked agent-bus
 cargo install --git https://github.com/dangtienhung/agent-bus
 ```
 
-`npx agent-bus up` works for a quick try, but a global install is recommended. agent-bus writes its binary's absolute path into session scripts (`run/*.sh`), `claude-mcp.json` and hooks. npx's cache path can be cleaned or change between versions, breaking a running session.
+`npx harness-agent-bus up` works for a quick try, but a global install is recommended. agent-bus writes its binary's absolute path into session scripts (`run/*.sh`), `claude-mcp.json` and hooks. npx's cache path can be cleaned or change between versions, breaking a running session.
 
 Check the installed version:
 

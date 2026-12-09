@@ -12,6 +12,10 @@ All notable changes to this project are documented here. The format follows [Kee
 - `agent-bus up --task-budget-min N` / `AGENT_BUS_TASK_BUDGET_MIN` (default 60, `0` disables): `wait_for_tasks` warns the lead once when a task has been open longer than its budget.
 - Lead prompt and bundled `worker-codex` skill require stated acceptance criteria, verification output, independent read-only review of non-trivial diffs, approval rationale and lessons from repeated feedback.
 
+### Changed
+
+- The npm package is `harness-agent-bus` (npm rejected `agent-bus` as too similar to an existing package). The command is still `agent-bus`.
+
 ## [0.1.0] - 2026-12-09
 
 First release.
