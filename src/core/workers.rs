@@ -511,6 +511,7 @@ mod tests {
         let id = db::create_task(
             &db,
             &db::NewTask {
+                acceptance: None,
                 title: "budget test",
                 brief: "brief",
                 worker: "codex-1",

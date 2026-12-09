@@ -83,6 +83,7 @@ mod tests {
         let id = create_task(
             &db,
             &NewTask {
+                acceptance: None,
                 title: "Review log",
                 brief: "Write review decisions",
                 worker: "codex-3",

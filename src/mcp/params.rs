@@ -83,6 +83,12 @@ pub const CANCEL_TASK_DESCRIPTION: &str =
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DelegateTask {
+    #[serde(default)]
+    #[schemars(
+        description = "Checkable acceptance criteria, one per item. Include at least one about what must NOT happen. Shown to the worker and again in get_task_diff.",
+        with = "Vec<String>"
+    )]
+    pub acceptance: Option<Vec<String>>,
     #[schemars(description = "Short task title", length(min = 3))]
     pub title: String,
     #[schemars(

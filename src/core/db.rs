@@ -102,6 +102,7 @@ pub struct Agent {
 }
 #[derive(Debug, Clone)]
 pub struct Task {
+    pub acceptance: Option<String>,
     pub id: i64,
     pub title: String,
     pub brief: String,
@@ -136,6 +137,7 @@ pub struct TaskQuery<'a> {
     pub limit: Option<u32>,
 }
 pub struct NewTask<'a> {
+    pub acceptance: Option<&'a [String]>,
     pub title: &'a str,
     pub brief: &'a str,
     pub worker: &'a str,
@@ -193,6 +195,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   review_round INTEGER NOT NULL DEFAULT 0,
   stall_nudges INTEGER NOT NULL DEFAULT 0,
   review_tree TEXT,
+  acceptance TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -212,6 +215,7 @@ CREATE INDEX IF NOT EXISTS idx_msg_to ON messages(to_agent, delivered_at, read_a
 const COLUMNS_ADDED: &[(&str, &str, &str)] = &[
     ("tasks", "review_tree", "TEXT"),
     ("agents", "launched_at", "TEXT"),
+    ("tasks", "acceptance", "TEXT"),
 ];
 
 /// $AGENT_BUS_DIR or the error "AGENT_BUS_DIR is not set. Start agents through `agent-bus up`."
@@ -325,7 +329,12 @@ pub fn list_tasks(db: &Db, q: &TaskQuery) -> anyhow::Result<Vec<Task>> {
     Ok(rows)
 }
 pub fn create_task(db: &Db, t: &NewTask) -> anyhow::Result<i64> {
-    db.execute("INSERT INTO tasks(title, brief, worker, status, base_commit) VALUES(?, ?, ?, 'assigned', ?)", params![t.title, t.brief, t.worker, t.base])?;
+    let acceptance = t
+        .acceptance
+        .filter(|items| !items.is_empty())
+        .map(serde_json::to_string)
+        .transpose()?;
+    db.execute("INSERT INTO tasks(title, brief, worker, status, base_commit, acceptance) VALUES(?, ?, ?, 'assigned', ?, ?)", params![t.title, t.brief, t.worker, t.base, acceptance])?;
     Ok(db.last_insert_rowid())
 }
 pub fn update_task(db: &Db, id: i64, u: &TaskUpdate) -> anyhow::Result<()> {
@@ -544,6 +553,7 @@ fn agent_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
 
 fn task_row(row: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
+        acceptance: row.get("acceptance")?,
         id: row.get("id")?,
         title: row.get("title")?,
         brief: row.get("brief")?,
@@ -583,6 +593,56 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn acceptance_migrates_and_stores_json_or_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Connection::open(dir.path().join("bus.db")).unwrap();
+        old.execute_batch(&SCHEMA.replace("  acceptance TEXT,\n", ""))
+            .unwrap();
+        old.execute("INSERT INTO tasks(title, brief, worker, status, base_commit) VALUES('old', 'unchanged', 'codex-1', 'done', 'abc')", []).unwrap();
+        drop(old);
+        let db = open_db(dir.path()).unwrap();
+        assert!(get_task(&db, 1).unwrap().unwrap().acceptance.is_none());
+        let criteria = vec![
+            "Returns a result".into(),
+            "Must not overwrite café\nfiles".into(),
+        ];
+        for acceptance in [None, Some(&[][..]), Some(criteria.as_slice())] {
+            let id = create_task(
+                &db,
+                &NewTask {
+                    title: "Task",
+                    brief: "unchanged",
+                    worker: "codex-1",
+                    base: "abc",
+                    acceptance,
+                },
+            )
+            .unwrap();
+            let task = get_task(&db, id).unwrap().unwrap();
+            assert_eq!(task.brief, "unchanged");
+            if acceptance.is_some_and(|items| !items.is_empty()) {
+                let raw = task.acceptance.unwrap();
+                assert_eq!(serde_json::from_str::<Vec<String>>(&raw).unwrap(), criteria);
+                let sql: String = db
+                    .query_row("SELECT acceptance FROM tasks WHERE id = ?", [id], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(sql, raw);
+            } else {
+                assert!(task.acceptance.is_none());
+            }
+        }
+        drop(db);
+        assert_eq!(
+            list_tasks(&open_db(dir.path()).unwrap(), &TaskQuery::default())
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
     #[test]
     fn migrate_adds_launched_at_to_old_agents() {
         let dir = tempfile::tempdir().unwrap();
@@ -659,6 +719,7 @@ mod tests {
         let id = create_task(
             &db,
             &NewTask {
+                acceptance: None,
                 title: "task",
                 brief: "brief",
                 worker: "codex-1",
@@ -737,6 +798,7 @@ mod tests {
         let id = create_task(
             &db,
             &NewTask {
+                acceptance: None,
                 title: "t",
                 brief: "b",
                 worker: "codex-1",
@@ -801,6 +863,7 @@ mod tests {
         let id = create_task(
             &db,
             &NewTask {
+                acceptance: None,
                 title: "t",
                 brief: "b",
                 worker: "codex-1",

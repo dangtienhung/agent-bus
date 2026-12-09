@@ -398,6 +398,7 @@ mod tests {
         let id = create_task(
             &db,
             &NewTask {
+                acceptance: None,
                 title: "Example",
                 brief: "Self-contained instructions",
                 worker: "codex-1",
@@ -517,6 +518,7 @@ mod tests {
         let done = create_task(
             &db,
             &NewTask {
+                acceptance: None,
                 title: "Done",
                 brief: "Finished work",
                 worker: "codex-1",
