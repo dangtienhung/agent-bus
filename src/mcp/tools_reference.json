@@ -116,6 +116,27 @@
       "name": "delegate_task"
     },
     {
+      "description": "End the unattended run: write .agent-bus/run/report.md and set the run status. succeeded is refused while tasks are open. In PR mode, succeeded pushes the run branch and opens one pull request.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "summary": {
+            "minLength": 10,
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "name": "finish_run"
+    },
+    {
       "description": "Show a task's changes (new files included). Lists the changed files with line counts; small diffs come inline, larger ones only as the list: then call again with `files` for the patches you need. After request_changes, the default scope shows only what changed since your last review; use scope 'full' for everything since the task began.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",

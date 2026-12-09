@@ -251,6 +251,28 @@ impl BusServer {
         .await
     }
 
+    #[tool(description = FINISH_RUN_DESCRIPTION)]
+    async fn finish_run(&self, Parameters(a): Parameters<FinishRun>) -> CallToolResult {
+        safe(async {
+            let c = ctx()?;
+            let finished = crate::core::run::finish_run(&c.db(), &c.dir, &a.status, &a.summary)?;
+            let mut result = format!(
+                "Run status: {}\nReport: {}",
+                a.status,
+                finished.report_path.display()
+            );
+            if let Some(pr) = finished.pull_request {
+                result.push_str(&crate::core::run::publish_pull_request(
+                    &c.root,
+                    &pr,
+                    &finished.report_path,
+                ));
+            }
+            Ok(text(result))
+        })
+        .await
+    }
+
     #[tool(description = WAIT_FOR_TASKS_DESCRIPTION)]
     async fn wait_for_tasks(
         &self,
@@ -304,6 +326,7 @@ impl BusServer {
                         report_task_over_budget(t)?;
                     }
                 }
+                crate::core::run::report_run_over_budget(&c.db())?;
                 let unread = count_unread(&c.db(), LEAD, &UnreadFilter::default())?;
                 if unread > 0 || in_flight == 0 || Instant::now() >= deadline {
                     // Cancellation must not consume a message that the caller will never receive.
