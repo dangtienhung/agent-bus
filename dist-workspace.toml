@@ -18,7 +18,7 @@ install-path = "CARGO_HOME"
 install-updater = false
 tap = "dangtienhung/homebrew-tap"
 formula = "agent-bus"
-npm-package = "agent-bus"
+npm-package = "harness-agent-bus"
 publish-jobs = ["homebrew", "./publish-npm"]
 github-custom-job-permissions = { "publish-npm" = { contents = "read", "id-token" = "write" } }
 pr-run-mode = "plan"
