@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-10
+
 ### Added
 
 - `report_done` requires `verification` (commands run and last output lines) and runs the configured `--check` in the worker's worktree first. Failures refuse reporting; timeouts (min(check timeout, 270 s)) allow it, and `approve_task` runs the check again. Workers run tests once on the clean worktree before edits.
@@ -57,5 +59,6 @@ First release.
 - `approve_task` refuses to merge when the main repo is no longer on the branch `agent-bus up` started on.
 - `delegate_task` cleans up the new worktree, branch and task when the worker's pane cannot be opened.
 
-[Unreleased]: https://github.com/dangtienhung/agent-bus/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/dangtienhung/agent-bus/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/dangtienhung/agent-bus/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/dangtienhung/agent-bus/releases/tag/v0.1.0
