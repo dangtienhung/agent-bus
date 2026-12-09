@@ -65,6 +65,19 @@ pub fn status_line() {
 }
 
 pub fn status() -> anyhow::Result<()> {
+    let args = std::env::args().skip(2).collect::<Vec<_>>();
+    if super::args::flag(&args, "--reviews") {
+        let count = super::args::int_opt(&args, "--reviews", 10)?;
+        let lines = crate::core::reviews::recent(&locate_bus_dir()?, count.try_into()?)?;
+        if lines.is_empty() {
+            println!("No review decisions yet.");
+        } else {
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        return Ok(());
+    }
     locate_bus_dir()?;
     let c = ctx()?;
     println!("AGENTS");

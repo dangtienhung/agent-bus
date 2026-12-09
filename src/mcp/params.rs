@@ -36,6 +36,12 @@ pub struct ApproveTask {
     #[serde(default)]
     #[schemars(with = "String")]
     pub commit_message: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Why this is good to merge: which acceptance criteria you checked and how. Saved in .agent-bus/logs/reviews.jsonl.",
+        with = "String"
+    )]
+    pub rationale: Option<String>,
     #[serde(default = "default_approve_task_merge")]
     pub merge: bool,
     #[serde(default = "default_approve_task_skip_check")]
