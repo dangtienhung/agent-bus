@@ -228,32 +228,86 @@ impl BusServer {
             let c = ctx()?;
             let t = require_task(a.task_id)?;
             let w = get_agent(&c.db(), &t.worker)?;
-            let worktree = w.as_ref().and_then(|w| w.worktree.as_deref()).filter(|s| !s.is_empty()).ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", t.worker))?;
+            let worktree = w
+                .as_ref()
+                .and_then(|w| w.worktree.as_deref())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", t.worker))?;
             let dir = Path::new(worktree);
             let mut from = t.base_commit.as_str();
             let mut label = format!("task base {} → current worktree", short(&t.base_commit));
-            let reviewed = t.review_tree.as_deref().filter(|tree| !tree.is_empty() && object_exists(dir, tree));
-            if a.scope == DiffScope::SinceReview && reviewed.is_none() { return Ok(fail(format!("Task #{} has no review snapshot yet. Use scope 'full'.", t.id))); }
+            let reviewed = t
+                .review_tree
+                .as_deref()
+                .filter(|tree| !tree.is_empty() && object_exists(dir, tree));
+            if a.scope == DiffScope::SinceReview && reviewed.is_none() {
+                return Ok(fail(format!(
+                    "Task #{} has no review snapshot yet. Use scope 'full'.",
+                    t.id
+                )));
+            }
             if a.scope != DiffScope::Full {
                 if let Some(tree) = reviewed {
                     from = tree;
-                    label = format!("your last review (round {}) → current worktree. Use scope 'full' for the whole change", t.review_round);
+                    label = format!(
+                        "your last review (round {}) → current worktree. \
+                        Use scope 'full' for the whole change",
+                        t.review_round
+                    );
                 }
             }
             let tree = snapshot_tree(dir)?;
             let d = tree_diff(dir, from, &tree, a.max_chars as usize, a.files.as_deref())?;
             let merge = check_merge(&t, dir, &tree)?;
-            let head = format!("Task #{} \"{}\": worker {}, status {}, round {}\nWorktree (read files / run \
+            let head = format!(
+                "Task #{} \"{}\": worker {}, status {}, round {}\nWorktree (read files / run \
                 tests here): {}\nComparing: {}\n{}\n\nWorker summary:\n{}\n\nChanged files \
-                ({}):\n{}", t.id, t.title, t.worker, t.status.as_str(), t.review_round, worktree, label, merge.line, t.summary.as_deref().unwrap_or("(none)"), d.files.len(), if d.stat.is_empty() { "(no changes)\n" } else { &d.stat });
-            if a.files.as_ref().is_none_or(|files| files.is_empty()) && d.total_chars > INLINE_DIFF_CHARS {
-                return Ok(text(format!("{head}\nThe patch is {} characters, so it is not shown. Call get_task_diff \
+                ({}):\n{}",
+                t.id,
+                t.title,
+                t.worker,
+                t.status.as_str(),
+                t.review_round,
+                worktree,
+                label,
+                merge.line,
+                t.summary.as_deref().unwrap_or("(none)"),
+                d.files.len(),
+                if d.stat.is_empty() {
+                    "(no changes)\n"
+                } else {
+                    &d.stat
+                }
+            );
+            if a.files.as_ref().is_none_or(|files| files.is_empty())
+                && d.total_chars > INLINE_DIFF_CHARS
+            {
+                return Ok(text(format!(
+                    "{head}\nThe patch is {} characters, so it is not shown. Call get_task_diff \
                     again with `files` for the paths you want to review, or read them in the \
-                    worktree.", d.total_chars)));
+                    worktree.",
+                    d.total_chars
+                )));
             }
-            let cut = if d.truncated { format!("\n(Patch cut at {} of {} characters: ask for fewer files, or read them in the worktree.)\n", a.max_chars, d.total_chars) } else { String::new() };
-            Ok(text(format!("{head}{cut}\n{}", if d.diff.is_empty() { "(empty patch)" } else { &d.diff })))
-        }).await
+            let cut = if d.truncated {
+                format!(
+                    "\n(Patch cut at {} of {} characters: ask for fewer files, \
+                    or read them in the worktree.)\n",
+                    a.max_chars, d.total_chars
+                )
+            } else {
+                String::new()
+            };
+            Ok(text(format!(
+                "{head}{cut}\n{}",
+                if d.diff.is_empty() {
+                    "(empty patch)"
+                } else {
+                    &d.diff
+                }
+            )))
+        })
+        .await
     }
 
     #[tool(description = REQUEST_CHANGES_DESCRIPTION)]
@@ -264,32 +318,114 @@ impl BusServer {
         safe(async {
             let c = ctx()?;
             let t = require_task(a.task_id)?;
-            if ![TaskStatus::Done, TaskStatus::Blocked].contains(&t.status) { return Ok(fail(format!("Task #{} is {}; changes can only be requested on a done or blocked task.", t.id, t.status.as_str()))); }
-            if t.review_round >= i64::from(c.max_rounds) { return Ok(fail(format!("Task #{} has used all {} review rounds. Fix the rest yourself, approve it, or ask the user.", t.id, c.max_rounds))); }
+            if ![TaskStatus::Done, TaskStatus::Blocked].contains(&t.status) {
+                return Ok(fail(format!(
+                    "Task #{} is {}; changes can only be requested on a done or blocked task.",
+                    t.id,
+                    t.status.as_str()
+                )));
+            }
+            if t.review_round >= i64::from(c.max_rounds) {
+                return Ok(fail(format!(
+                    "Task #{} has used all {} review rounds. Fix the rest yourself, \
+                    approve it, or ask the user.",
+                    t.id, c.max_rounds
+                )));
+            }
             let w = get_agent(&c.db(), &t.worker)?;
-            let worktree = w.as_ref().and_then(|w| w.worktree.as_deref()).filter(|s| !s.is_empty());
-            let mut review_tree = worktree.map(|dir| snapshot_tree(Path::new(dir))).transpose()?;
+            let worktree = w
+                .as_ref()
+                .and_then(|w| w.worktree.as_deref())
+                .filter(|s| !s.is_empty());
+            let mut review_tree = worktree
+                .map(|dir| snapshot_tree(Path::new(dir)))
+                .transpose()?;
             let mut base = t.base_commit.clone();
             let mut moved = String::new();
             if a.update_base {
-                let worktree = worktree.ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", t.worker))?;
+                let worktree = worktree
+                    .ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", t.worker))?;
                 let main = rev_parse(&c.root, &format!("refs/heads/{}", c.main_branch))?;
-                if main == t.base_commit { return Ok(fail(format!("{} has not moved since task #{} started: nothing to update. Drop update_base.", c.main_branch, t.id))); }
-                let conflicts = move_changes_onto(Path::new(worktree), &t.base_commit, &main, Some(&c.main_branch))?;
+                if main == t.base_commit {
+                    return Ok(fail(format!(
+                        "{} has not moved since task #{} started: nothing to update. \
+                        Drop update_base.",
+                        c.main_branch, t.id
+                    )));
+                }
+                let conflicts = move_changes_onto(
+                    Path::new(worktree),
+                    &t.base_commit,
+                    &main,
+                    Some(&c.main_branch),
+                )?;
                 base = main.clone();
                 review_tree = None;
-                let files = if conflicts.is_empty() { String::new() } else { format!(" Resolve the conflict markers (<<<<<<< ======= >>>>>>>) in: {}.", conflicts.join(", ")) };
-                a.feedback = format!("{} moved on: the bus moved your changes onto it ({}).{}\n\n{}", c.main_branch, short(&main), files, a.feedback);
-                moved = format!(" Moved its changes onto {} {}{}.", c.main_branch, short(&main), if conflicts.is_empty() { ", no conflicts".into() } else { format!("; conflicts to resolve in: {}", conflicts.join(", ")) });
+                let files = if conflicts.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " Resolve the conflict markers (<<<<<<< ======= >>>>>>>) in: {}.",
+                        conflicts.join(", ")
+                    )
+                };
+                a.feedback = format!(
+                    "{} moved on: the bus moved your changes onto it ({}).{}\n\n{}",
+                    c.main_branch,
+                    short(&main),
+                    files,
+                    a.feedback
+                );
+                moved = format!(
+                    " Moved its changes onto {} {}{}.",
+                    c.main_branch,
+                    short(&main),
+                    if conflicts.is_empty() {
+                        ", no conflicts".into()
+                    } else {
+                        format!("; conflicts to resolve in: {}", conflicts.join(", "))
+                    }
+                );
             }
             {
                 let db = c.db();
-                update_task(&db, t.id, &TaskUpdate { status: Some(TaskStatus::ChangesRequested), feedback: Some(Some(a.feedback.clone())), review_round: Some(t.review_round + 1), stall_nudges: Some(0), review_tree: Some(review_tree), base_commit: Some(base), ..Default::default() })?;
-                post_message(&db, &NewMessage { from: LEAD, to: &t.worker, kind: "changes_requested", task_id: Some(t.id), body: &a.feedback })?;
+                update_task(
+                    &db,
+                    t.id,
+                    &TaskUpdate {
+                        status: Some(TaskStatus::ChangesRequested),
+                        feedback: Some(Some(a.feedback.clone())),
+                        review_round: Some(t.review_round + 1),
+                        stall_nudges: Some(0),
+                        review_tree: Some(review_tree),
+                        base_commit: Some(base),
+                        ..Default::default()
+                    },
+                )?;
+                post_message(
+                    &db,
+                    &NewMessage {
+                        from: LEAD,
+                        to: &t.worker,
+                        kind: "changes_requested",
+                        task_id: Some(t.id),
+                        body: &a.feedback,
+                    },
+                )?;
             }
             let sent = deliver(&t.worker).await?;
-            Ok(text(format!("Sent round {} feedback to {}{}.{moved}", t.review_round + 1, t.worker, if sent { "" } else { " (worker is busy; it will get it when its turn ends)" })))
-        }).await
+            Ok(text(format!(
+                "Sent round {} feedback to {}{}.{moved}",
+                t.review_round + 1,
+                t.worker,
+                if sent {
+                    ""
+                } else {
+                    " (worker is busy; it will get it when its turn ends)"
+                }
+            )))
+        })
+        .await
     }
 
     #[tool(description = APPROVE_TASK_DESCRIPTION)]
@@ -301,50 +437,140 @@ impl BusServer {
         safe(async {
             let c = ctx()?;
             let t = require_task(a.task_id)?;
-            if t.status != TaskStatus::Done { return Ok(fail(format!("Task #{} is {}; only a done task can be approved.", t.id, t.status.as_str()))); }
+            if t.status != TaskStatus::Done {
+                return Ok(fail(format!(
+                    "Task #{} is {}; only a done task can be approved.",
+                    t.id,
+                    t.status.as_str()
+                )));
+            }
             if a.merge {
                 let branch = current_branch(&c.root);
-                if branch.as_deref() != Some(&c.main_branch) { return Ok(fail(format!("The main repo is on {}, not {}. Ask the user to check out {} again, or \
-                    approve with merge=false and merge by hand.", branch.as_deref().unwrap_or("a detached HEAD"), c.main_branch, c.main_branch))); }
+                if branch.as_deref() != Some(&c.main_branch) {
+                    return Ok(fail(format!(
+                        "The main repo is on {}, not {}. Ask the user to check out {} again, or \
+                        approve with merge=false and merge by hand.",
+                        branch.as_deref().unwrap_or("a detached HEAD"),
+                        c.main_branch,
+                        c.main_branch
+                    )));
+                }
             }
-            let w = get_agent(&c.db(), &t.worker)?.ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", t.worker))?;
-            let worktree = w.worktree.as_deref().ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", t.worker))?;
+            let w = get_agent(&c.db(), &t.worker)?
+                .ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", t.worker))?;
+            let worktree = w
+                .worktree
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", t.worker))?;
             let dir = Path::new(worktree);
             if a.merge {
                 let m = check_merge(&t, dir, &snapshot_tree(dir)?)?;
-                if !m.conflicts.is_empty() { return Ok(fail(format!("Not merged: nothing was committed.\n{}", m.line))); }
+                if !m.conflicts.is_empty() {
+                    return Ok(fail(format!(
+                        "Not merged: nothing was committed.\n{}",
+                        m.line
+                    )));
+                }
             }
             let mut checked = String::new();
             if !c.check_cmd.is_empty() && !a.skip_check {
-                let r = run_shell(&c.check_cmd, ShellOptions { cwd: dir, env: vec![("PATH".into(), c.path_env.clone())], timeout_ms: c.check_timeout_sec * 1000, cancel: Some(call.ct.clone()), keep_chars: CHECK_OUTPUT_CHARS }).await;
-                if r.cancelled { return Ok(fail("approve_task was cancelled while the check was running. Nothing was committed.")); }
+                let r = run_shell(
+                    &c.check_cmd,
+                    ShellOptions {
+                        cwd: dir,
+                        env: vec![("PATH".into(), c.path_env.clone())],
+                        timeout_ms: c.check_timeout_sec * 1000,
+                        cancel: Some(call.ct.clone()),
+                        keep_chars: CHECK_OUTPUT_CHARS,
+                    },
+                )
+                .await;
+                if r.cancelled {
+                    return Ok(fail(
+                        "approve_task was cancelled while the check was running. \
+                        Nothing was committed.",
+                    ));
+                }
                 if !r.ok {
-                    let why = if r.timed_out { format!("did not finish within {} s", c.check_timeout_sec) } else { format!("failed (exit code {})", r.code.map(|code| code.to_string()).unwrap_or_else(|| "null".into())) };
+                    let why = if r.timed_out {
+                        format!("did not finish within {} s", c.check_timeout_sec)
+                    } else {
+                        format!(
+                            "failed (exit code {})",
+                            r.code
+                                .map(|code| code.to_string())
+                                .unwrap_or_else(|| "null".into())
+                        )
+                    };
                     let output = r.output.trim();
-                    return Ok(fail(format!("Not approved: the check `{}` {} in {}. Nothing was committed.\nLast \
+                    return Ok(fail(format!(
+                        "Not approved: the check `{}` {} in {}. Nothing was committed.\nLast \
                         output:\n{}\n\nSend the failure to the worker with request_changes. Use \
-                        skip_check only if the failure is not caused by this task.", c.check_cmd, why, worktree, if output.is_empty() { "(none)" } else { output })));
+                        skip_check only if the failure is not caused by this task.",
+                        c.check_cmd,
+                        why,
+                        worktree,
+                        if output.is_empty() { "(none)" } else { output }
+                    )));
                 }
                 checked = format!(" Check `{}` passed.", c.check_cmd);
-            } else if !c.check_cmd.is_empty() { checked = " Check skipped.".into(); }
-            let committed = commit_all(dir, &a.commit_message.unwrap_or_else(|| format!("{}\n\nagent-bus task #{} by {}", t.title, t.id, t.worker)))?;
+            } else if !c.check_cmd.is_empty() {
+                checked = " Check skipped.".into();
+            }
+            let committed = commit_all(
+                dir,
+                &a.commit_message.unwrap_or_else(|| {
+                    format!("{}\n\nagent-bus task #{} by {}", t.title, t.id, t.worker)
+                }),
+            )?;
             let branch = nullable(w.branch.as_deref());
-            let mut note = if committed { format!("Committed on {branch}.") } else { "Nothing to commit.".into() };
+            let mut note = if committed {
+                format!("Committed on {branch}.")
+            } else {
+                "Nothing to commit.".into()
+            };
             note.push_str(&checked);
             let mut status = TaskStatus::Approved;
             if a.merge && committed {
-                let m = merge_branch(&c.root, branch, &format!("Merge {branch}: task #{} {}", t.id, t.title));
-                if m.ok { status = TaskStatus::Merged; note.push_str(&format!(" Merged into {}.", c.main_branch)); }
-                else { note.push_str(&format!("\n{}\nBranch {branch} keeps the commit; merge it or resolve the conflict in \
-                    the main repo yourself.", m.detail)); }
-            } else if a.merge { status = TaskStatus::Merged; }
+                let m = merge_branch(
+                    &c.root,
+                    branch,
+                    &format!("Merge {branch}: task #{} {}", t.id, t.title),
+                );
+                if m.ok {
+                    status = TaskStatus::Merged;
+                    note.push_str(&format!(" Merged into {}.", c.main_branch));
+                } else {
+                    note.push_str(&format!(
+                        "\n{}\nBranch {branch} keeps the commit; merge it or resolve \
+                        the conflict in \
+                        the main repo yourself.",
+                        m.detail
+                    ));
+                }
+            } else if a.merge {
+                status = TaskStatus::Merged;
+            }
             {
                 let db = c.db();
-                update_task(&db, t.id, &TaskUpdate { status: Some(status), ..Default::default() })?;
+                update_task(
+                    &db,
+                    t.id,
+                    &TaskUpdate {
+                        status: Some(status),
+                        ..Default::default()
+                    },
+                )?;
                 set_current_task(&db, &t.worker, None)?;
             }
-            Ok(text(format!("Task #{} → {}. {}", t.id, status.as_str(), note)))
-        }).await
+            Ok(text(format!(
+                "Task #{} → {}. {}",
+                t.id,
+                status.as_str(),
+                note
+            )))
+        })
+        .await
     }
 
     #[tool(description = AMEND_TASK_DESCRIPTION)]
@@ -352,16 +578,57 @@ impl BusServer {
         safe(async {
             let c = ctx()?;
             let t = require_task(a.task_id)?;
-            if t.status == TaskStatus::Done { return Ok(fail(format!("Task #{} is already done: put the change in request_changes instead.", t.id))); }
-            if !WORKING_TASK_STATUSES.contains(&t.status) && t.status != TaskStatus::Blocked { return Ok(fail(format!("Task #{} is {}; only a task in progress can be amended.", t.id, t.status.as_str()))); }
+            if t.status == TaskStatus::Done {
+                return Ok(fail(format!(
+                    "Task #{} is already done: put the change in request_changes instead.",
+                    t.id
+                )));
+            }
+            if !WORKING_TASK_STATUSES.contains(&t.status) && t.status != TaskStatus::Blocked {
+                return Ok(fail(format!(
+                    "Task #{} is {}; only a task in progress can be amended.",
+                    t.id,
+                    t.status.as_str()
+                )));
+            }
             {
                 let db = c.db();
-                if t.status == TaskStatus::Blocked { update_task(&db, t.id, &TaskUpdate { status: Some(TaskStatus::InProgress), stall_nudges: Some(0), ..Default::default() })?; }
-                post_message(&db, &NewMessage { from: LEAD, to: &t.worker, kind: "task_amended", task_id: Some(t.id), body: &a.note })?;
+                if t.status == TaskStatus::Blocked {
+                    update_task(
+                        &db,
+                        t.id,
+                        &TaskUpdate {
+                            status: Some(TaskStatus::InProgress),
+                            stall_nudges: Some(0),
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                post_message(
+                    &db,
+                    &NewMessage {
+                        from: LEAD,
+                        to: &t.worker,
+                        kind: "task_amended",
+                        task_id: Some(t.id),
+                        body: &a.note,
+                    },
+                )?;
             }
             let sent = deliver(&t.worker).await?;
-            Ok(text(format!("Task #{} updated. {} {}.", t.id, t.worker, if sent { "was told now" } else { "is busy: it will be told when its turn ends, and cannot report done before reading the update" })))
-        }).await
+            Ok(text(format!(
+                "Task #{} updated. {} {}.",
+                t.id,
+                t.worker,
+                if sent {
+                    "was told now"
+                } else {
+                    "is busy: it will be told when its turn ends, \
+                    and cannot report done before reading the update"
+                }
+            )))
+        })
+        .await
     }
 
     #[tool(description = CANCEL_TASK_DESCRIPTION)]
