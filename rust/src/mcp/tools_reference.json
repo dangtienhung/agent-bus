@@ -1,0 +1,390 @@
+{
+  "lead": [
+    {
+      "description": "Add or change requirements of a task the worker is still working on (e.g. the user added something). The note is kept with the task (get_task shows it after the brief) and the worker is told. The worker cannot report_done until it has read it. For a task that is already done, use request_changes instead.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "note": {
+            "description": "Self-contained: what to add or change, and what it replaces",
+            "minLength": 5,
+            "type": "string"
+          },
+          "task_id": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task_id",
+          "note"
+        ],
+        "type": "object"
+      },
+      "name": "amend_task"
+    },
+    {
+      "description": "Approve a finished task: run the project check (if configured), commit the worker's changes on its branch and (by default) merge into the main branch. Refuses when the check fails or the merge would conflict.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "commit_message": {
+            "type": "string"
+          },
+          "merge": {
+            "default": true,
+            "type": "boolean"
+          },
+          "skip_check": {
+            "default": false,
+            "description": "Do not run the project check (only when its failure is not caused by this task)",
+            "type": "boolean"
+          },
+          "task_id": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "name": "approve_task"
+    },
+    {
+      "description": "Cancel an open task (e.g. its worker died, or the plan changed). Frees the worker, DISCARDS its uncommitted changes in the worktree, and tells it to stop. Delegate the work again afterwards if it is still needed.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "reason": {
+            "default": "",
+            "type": "string"
+          },
+          "task_id": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "name": "cancel_task"
+    },
+    {
+      "description": "Assign a self-contained task to a Codex worker. Omit `worker` to reuse an idle worker or spawn a new one (new tmux pane + git worktree). The worker cannot see your conversation: include goal, files, constraints, acceptance criteria and how to test.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "brief": {
+            "description": "Full self-contained instructions for the worker",
+            "minLength": 20,
+            "type": "string"
+          },
+          "title": {
+            "description": "Short task title",
+            "minLength": 3,
+            "type": "string"
+          },
+          "worker": {
+            "description": "Existing worker name, e.g. codex-1",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "brief"
+        ],
+        "type": "object"
+      },
+      "name": "delegate_task"
+    },
+    {
+      "description": "Show a task's changes (new files included). Lists the changed files with line counts; small diffs come inline, larger ones only as the list: then call again with `files` for the patches you need. After request_changes, the default scope shows only what changed since your last review; use scope 'full' for everything since the task began.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "files": {
+            "description": "Only return the patch for these paths (as listed, relative to the repo root)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "max_chars": {
+            "default": 60000,
+            "description": "Cut the patch after this many characters",
+            "maximum": 400000,
+            "minimum": 1000,
+            "type": "integer"
+          },
+          "scope": {
+            "default": "auto",
+            "description": "auto = since_review when the task has been reviewed before, else full",
+            "enum": [
+              "auto",
+              "full",
+              "since_review"
+            ],
+            "type": "string"
+          },
+          "task_id": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "name": "get_task_diff"
+    },
+    {
+      "description": "List agents and recent tasks with their status.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_status"
+    },
+    {
+      "description": "Read the last lines of a worker's terminal (tmux pane) to check progress.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "lines": {
+            "default": 60,
+            "maximum": 400,
+            "minimum": 10,
+            "type": "integer"
+          },
+          "worker": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker"
+        ],
+        "type": "object"
+      },
+      "name": "peek_worker"
+    },
+    {
+      "description": "Read (and mark as read) your unread messages.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {},
+        "type": "object"
+      },
+      "name": "read_inbox"
+    },
+    {
+      "description": "Send review feedback to the worker and ask it to fix the task. Be concrete and numbered. With update_base, the bus first moves the worker's changes onto the latest main branch (when get_task_diff reports a conflict); conflicting files get conflict markers and the worker is told to resolve them.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "feedback": {
+            "minLength": 10,
+            "type": "string"
+          },
+          "task_id": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
+          },
+          "update_base": {
+            "default": false,
+            "description": "Move the worker's changes onto the latest main branch first",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "task_id",
+          "feedback"
+        ],
+        "type": "object"
+      },
+      "name": "request_changes"
+    },
+    {
+      "description": "Send a chat message to another agent ('lead' or a worker name such as codex-1).",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "task_id": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
+          },
+          "text": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "to",
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "send_message"
+    },
+    {
+      "description": "Close a worker's pane. Optionally remove its worktree (and branch if fully merged).",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "remove_worktree": {
+            "default": false,
+            "type": "boolean"
+          },
+          "worker": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker"
+        ],
+        "type": "object"
+      },
+      "name": "stop_worker"
+    },
+    {
+      "description": "Block until at least one task needs you (status done or blocked), a worker sends a message or stops, or the timeout passes. Returns immediately if something is already waiting. Call again after a timeout. The short default timeout lets you see messages the user typed while you were waiting: handle them before waiting again.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "task_ids": {
+            "description": "Only watch these tasks (default: all active tasks)",
+            "items": {
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "timeout_sec": {
+            "default": 110,
+            "maximum": 1500,
+            "minimum": 5,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "wait_for_tasks"
+    }
+  ],
+  "worker": [
+    {
+      "description": "Get your current task (and the lead's review feedback, if any). Call this first and whenever the bus tells you to.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {},
+        "type": "object"
+      },
+      "name": "get_task"
+    },
+    {
+      "description": "List agents and recent tasks with their status.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_status"
+    },
+    {
+      "description": "Read (and mark as read) your unread messages.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {},
+        "type": "object"
+      },
+      "name": "read_inbox"
+    },
+    {
+      "description": "Ask the lead a question / report a blocker for your task, then stop and wait for the answer.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "question": {
+            "minLength": 5,
+            "type": "string"
+          },
+          "task_id": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task_id",
+          "question"
+        ],
+        "type": "object"
+      },
+      "name": "report_blocked"
+    },
+    {
+      "description": "Tell the lead you finished the task. Include files changed, key decisions, how you tested, open issues.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "summary": {
+            "minLength": 10,
+            "type": "string"
+          },
+          "task_id": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task_id",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "name": "report_done"
+    },
+    {
+      "description": "Send a chat message to another agent ('lead' or a worker name such as codex-1).",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "task_id": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
+          },
+          "text": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "to",
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "send_message"
+    }
+  ]
+}
