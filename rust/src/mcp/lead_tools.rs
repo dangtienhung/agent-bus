@@ -1,1 +1,539 @@
-// Implemented in Task 4.
+use super::{
+    params::*,
+    result::{fail, fmt_messages, fmt_task, nullable, require_task, safe, text},
+    server::BusServer,
+};
+use crate::{
+    core::{
+        context::ctx,
+        db::*,
+        delivery::{deliver, LEAD},
+        tasks::cancel_task,
+        workers::*,
+    },
+    infra::{
+        git::*,
+        shell::{run_shell, sleep, ShellOptions},
+    },
+};
+use rmcp::{
+    handler::server::wrapper::Parameters, model::CallToolResult, service::RequestContext, tool,
+    tool_router, RoleServer,
+};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const POLL_MS: u64 = 2500;
+pub const WAIT_TIMEOUT_SEC: i64 = 110;
+pub const INLINE_DIFF_CHARS: usize = 12000;
+pub const CHECK_OUTPUT_CHARS: usize = 4000;
+
+struct MergeCheck {
+    line: String,
+    conflicts: Vec<String>,
+}
+
+fn check_merge(t: &Task, worktree: &Path, tree: &str) -> anyhow::Result<MergeCheck> {
+    let c = ctx()?;
+    let main = rev_parse(&c.root, &format!("refs/heads/{}", c.main_branch))?;
+    if main == t.base_commit {
+        return Ok(MergeCheck {
+            line: format!(
+                "Merge check: {} has not moved since the task started.",
+                c.main_branch
+            ),
+            conflicts: vec![],
+        });
+    }
+    let Some(m) = merge_preview(worktree, &t.base_commit, &main, tree)? else {
+        return Ok(MergeCheck {
+            line: "Merge check: unavailable (needs git 2.38 or later).".into(),
+            conflicts: vec![],
+        });
+    };
+    if m.clean {
+        return Ok(MergeCheck {
+            line: format!(
+                "Merge check: {} moved since the task started; the change still merges cleanly.",
+                c.main_branch
+            ),
+            conflicts: vec![],
+        });
+    }
+    Ok(MergeCheck {
+        line: format!(
+            "⚠ Merge check: {} moved since the task started and the change would \
+        CONFLICT in: {}. approve_task would fail: call request_changes with \
+        update_base: true so the worker resolves it on top of {}.",
+            c.main_branch,
+            m.conflicts.join(", "),
+            c.main_branch
+        ),
+        conflicts: m.conflicts,
+    })
+}
+
+#[tool_router(router = lead_router, vis = "pub(super)")]
+impl BusServer {
+    #[tool(description = DELEGATE_TASK_DESCRIPTION)]
+    async fn delegate_task(&self, Parameters(a): Parameters<DelegateTask>) -> CallToolResult {
+        safe(async {
+            let c = ctx()?;
+            let (agent_name, base, fresh) =
+                if let Some(worker) = a.worker.as_ref().filter(|s| !s.is_empty()) {
+                    let agent = get_agent(&c.db(), worker)?
+                        .ok_or_else(|| anyhow::anyhow!("No worker named '{worker}'."))?;
+                    let reuse = reusable(&agent);
+                    if !reuse.ok {
+                        return Ok(fail(format!(
+                            "Cannot assign to {worker}: {}.",
+                            reuse.why.as_deref().unwrap_or("undefined")
+                        )));
+                    }
+                    let base = refresh_worktree(&agent)?;
+                    (agent.name, base, false)
+                } else if let Some(idle) = active_workers()?.into_iter().find(|a| reusable(a).ok) {
+                    let base = refresh_worktree(&idle)?;
+                    (idle.name, base, false)
+                } else {
+                    if active_workers()?.len() >= c.max_workers as usize {
+                        return Ok(fail(format!(
+                            "All {} workers are busy. Wait (wait_for_tasks) or stop a worker.",
+                            c.max_workers
+                        )));
+                    }
+                    let (agent, base) = prepare_worker()?;
+                    (agent.name, base, true)
+                };
+            let id = {
+                let db = c.db();
+                let id = create_task(
+                    &db,
+                    &NewTask {
+                        title: &a.title,
+                        brief: &a.brief,
+                        worker: &agent_name,
+                        base: &base,
+                    },
+                )?;
+                set_current_task(&db, &agent_name, Some(id))?;
+                id
+            };
+            if fresh {
+                let agent = get_agent(&c.db(), &agent_name)?
+                    .ok_or_else(|| anyhow::anyhow!("No worker named '{agent_name}'."))?;
+                if let Err(error) = launch_worker(&agent) {
+                    stop_worker(&agent_name, true)?;
+                    return Err(error);
+                }
+            } else {
+                post_message(
+                    &c.db(),
+                    &NewMessage {
+                        from: LEAD,
+                        to: &agent_name,
+                        kind: "task_assigned",
+                        task_id: Some(id),
+                        body: &a.title,
+                    },
+                )?;
+                deliver(&agent_name).await?;
+            }
+            let agent = get_agent(&c.db(), &agent_name)?
+                .ok_or_else(|| anyhow::anyhow!("No worker named '{agent_name}'."))?;
+            Ok(text(format!(
+                "Task #{id} assigned to {agent_name}{}. Pane {}, worktree {}, branch {}, \
+                base {}. Use wait_for_tasks to wait for the result.",
+                if fresh { " (new worker)" } else { "" },
+                nullable(agent.pane_id.as_deref()),
+                nullable(agent.worktree.as_deref()),
+                nullable(agent.branch.as_deref()),
+                short(&base)
+            )))
+        })
+        .await
+    }
+
+    #[tool(description = WAIT_FOR_TASKS_DESCRIPTION)]
+    async fn wait_for_tasks(
+        &self,
+        Parameters(a): Parameters<WaitForTasks>,
+        call: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        safe(async {
+            let c = ctx()?;
+            let deadline = Instant::now() + Duration::from_secs(a.timeout_sec as u64);
+            loop {
+                if call.ct.is_cancelled() {
+                    return Ok(fail("wait_for_tasks was cancelled."));
+                }
+                let tasks = {
+                    let db = c.db();
+                    if let Some(ids) = a.task_ids.as_ref().filter(|ids| !ids.is_empty()) {
+                        ids.iter()
+                            .map(|&id| get_task(&db, id))
+                            .collect::<anyhow::Result<Vec<_>>>()?
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                    } else {
+                        list_tasks(
+                            &db,
+                            &TaskQuery {
+                                statuses: OPEN_TASK_STATUSES,
+                                ..Default::default()
+                            },
+                        )?
+                    }
+                };
+                let mut in_flight = 0;
+                for t in &tasks {
+                    if !WORKING_TASK_STATUSES.contains(&t.status) {
+                        continue;
+                    }
+                    let w = get_agent(&c.db(), &t.worker)?;
+                    let dead = w.as_ref().is_none_or(|w| {
+                        w.status == AgentStatus::Stopped
+                            || (w.pane_id.is_some() && !c.tmux.pane_alive(w.pane_id.as_deref()))
+                    });
+                    if dead {
+                        if let Some(w) = w {
+                            set_agent_status(&c.db(), &w.name, AgentStatus::Stopped)?;
+                            report_worker_stopped(&w.name)?;
+                        }
+                    } else {
+                        in_flight += 1;
+                    }
+                }
+                let unread = count_unread(&c.db(), LEAD, &UnreadFilter::default())?;
+                if unread > 0 || in_flight == 0 || Instant::now() >= deadline {
+                    // Cancellation must not consume a message that the caller will never receive.
+                    if call.ct.is_cancelled() {
+                        return Ok(fail("wait_for_tasks was cancelled."));
+                    }
+                    let inbox = read_inbox(&c.db(), LEAD)?;
+                    return Ok(text(wait_report(&tasks, &inbox, a.timeout_sec)));
+                }
+                sleep(POLL_MS, Some(&call.ct)).await;
+            }
+        })
+        .await
+    }
+
+    #[tool(description = GET_TASK_DIFF_DESCRIPTION)]
+    async fn get_task_diff(&self, Parameters(a): Parameters<GetTaskDiff>) -> CallToolResult {
+        safe(async {
+            let c = ctx()?;
+            let t = require_task(a.task_id)?;
+            let w = get_agent(&c.db(), &t.worker)?;
+            let worktree = w.as_ref().and_then(|w| w.worktree.as_deref()).filter(|s| !s.is_empty()).ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", t.worker))?;
+            let dir = Path::new(worktree);
+            let mut from = t.base_commit.as_str();
+            let mut label = format!("task base {} → current worktree", short(&t.base_commit));
+            let reviewed = t.review_tree.as_deref().filter(|tree| !tree.is_empty() && object_exists(dir, tree));
+            if a.scope == DiffScope::SinceReview && reviewed.is_none() { return Ok(fail(format!("Task #{} has no review snapshot yet. Use scope 'full'.", t.id))); }
+            if a.scope != DiffScope::Full {
+                if let Some(tree) = reviewed {
+                    from = tree;
+                    label = format!("your last review (round {}) → current worktree. Use scope 'full' for the whole change", t.review_round);
+                }
+            }
+            let tree = snapshot_tree(dir)?;
+            let d = tree_diff(dir, from, &tree, a.max_chars as usize, a.files.as_deref())?;
+            let merge = check_merge(&t, dir, &tree)?;
+            let head = format!("Task #{} \"{}\": worker {}, status {}, round {}\nWorktree (read files / run \
+                tests here): {}\nComparing: {}\n{}\n\nWorker summary:\n{}\n\nChanged files \
+                ({}):\n{}", t.id, t.title, t.worker, t.status.as_str(), t.review_round, worktree, label, merge.line, t.summary.as_deref().unwrap_or("(none)"), d.files.len(), if d.stat.is_empty() { "(no changes)\n" } else { &d.stat });
+            if a.files.as_ref().is_none_or(|files| files.is_empty()) && d.total_chars > INLINE_DIFF_CHARS {
+                return Ok(text(format!("{head}\nThe patch is {} characters, so it is not shown. Call get_task_diff \
+                    again with `files` for the paths you want to review, or read them in the \
+                    worktree.", d.total_chars)));
+            }
+            let cut = if d.truncated { format!("\n(Patch cut at {} of {} characters: ask for fewer files, or read them in the worktree.)\n", a.max_chars, d.total_chars) } else { String::new() };
+            Ok(text(format!("{head}{cut}\n{}", if d.diff.is_empty() { "(empty patch)" } else { &d.diff })))
+        }).await
+    }
+
+    #[tool(description = REQUEST_CHANGES_DESCRIPTION)]
+    async fn request_changes(
+        &self,
+        Parameters(mut a): Parameters<RequestChanges>,
+    ) -> CallToolResult {
+        safe(async {
+            let c = ctx()?;
+            let t = require_task(a.task_id)?;
+            if ![TaskStatus::Done, TaskStatus::Blocked].contains(&t.status) { return Ok(fail(format!("Task #{} is {}; changes can only be requested on a done or blocked task.", t.id, t.status.as_str()))); }
+            if t.review_round >= i64::from(c.max_rounds) { return Ok(fail(format!("Task #{} has used all {} review rounds. Fix the rest yourself, approve it, or ask the user.", t.id, c.max_rounds))); }
+            let w = get_agent(&c.db(), &t.worker)?;
+            let worktree = w.as_ref().and_then(|w| w.worktree.as_deref()).filter(|s| !s.is_empty());
+            let mut review_tree = worktree.map(|dir| snapshot_tree(Path::new(dir))).transpose()?;
+            let mut base = t.base_commit.clone();
+            let mut moved = String::new();
+            if a.update_base {
+                let worktree = worktree.ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", t.worker))?;
+                let main = rev_parse(&c.root, &format!("refs/heads/{}", c.main_branch))?;
+                if main == t.base_commit { return Ok(fail(format!("{} has not moved since task #{} started: nothing to update. Drop update_base.", c.main_branch, t.id))); }
+                let conflicts = move_changes_onto(Path::new(worktree), &t.base_commit, &main, Some(&c.main_branch))?;
+                base = main.clone();
+                review_tree = None;
+                let files = if conflicts.is_empty() { String::new() } else { format!(" Resolve the conflict markers (<<<<<<< ======= >>>>>>>) in: {}.", conflicts.join(", ")) };
+                a.feedback = format!("{} moved on: the bus moved your changes onto it ({}).{}\n\n{}", c.main_branch, short(&main), files, a.feedback);
+                moved = format!(" Moved its changes onto {} {}{}.", c.main_branch, short(&main), if conflicts.is_empty() { ", no conflicts".into() } else { format!("; conflicts to resolve in: {}", conflicts.join(", ")) });
+            }
+            {
+                let db = c.db();
+                update_task(&db, t.id, &TaskUpdate { status: Some(TaskStatus::ChangesRequested), feedback: Some(Some(a.feedback.clone())), review_round: Some(t.review_round + 1), stall_nudges: Some(0), review_tree: Some(review_tree), base_commit: Some(base), ..Default::default() })?;
+                post_message(&db, &NewMessage { from: LEAD, to: &t.worker, kind: "changes_requested", task_id: Some(t.id), body: &a.feedback })?;
+            }
+            let sent = deliver(&t.worker).await?;
+            Ok(text(format!("Sent round {} feedback to {}{}.{moved}", t.review_round + 1, t.worker, if sent { "" } else { " (worker is busy; it will get it when its turn ends)" })))
+        }).await
+    }
+
+    #[tool(description = APPROVE_TASK_DESCRIPTION)]
+    async fn approve_task(
+        &self,
+        Parameters(a): Parameters<ApproveTask>,
+        call: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        safe(async {
+            let c = ctx()?;
+            let t = require_task(a.task_id)?;
+            if t.status != TaskStatus::Done { return Ok(fail(format!("Task #{} is {}; only a done task can be approved.", t.id, t.status.as_str()))); }
+            if a.merge {
+                let branch = current_branch(&c.root);
+                if branch.as_deref() != Some(&c.main_branch) { return Ok(fail(format!("The main repo is on {}, not {}. Ask the user to check out {} again, or \
+                    approve with merge=false and merge by hand.", branch.as_deref().unwrap_or("a detached HEAD"), c.main_branch, c.main_branch))); }
+            }
+            let w = get_agent(&c.db(), &t.worker)?.ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", t.worker))?;
+            let worktree = w.worktree.as_deref().ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", t.worker))?;
+            let dir = Path::new(worktree);
+            if a.merge {
+                let m = check_merge(&t, dir, &snapshot_tree(dir)?)?;
+                if !m.conflicts.is_empty() { return Ok(fail(format!("Not merged: nothing was committed.\n{}", m.line))); }
+            }
+            let mut checked = String::new();
+            if !c.check_cmd.is_empty() && !a.skip_check {
+                let r = run_shell(&c.check_cmd, ShellOptions { cwd: dir, env: vec![("PATH".into(), c.path_env.clone())], timeout_ms: c.check_timeout_sec * 1000, cancel: Some(call.ct.clone()), keep_chars: CHECK_OUTPUT_CHARS }).await;
+                if r.cancelled { return Ok(fail("approve_task was cancelled while the check was running. Nothing was committed.")); }
+                if !r.ok {
+                    let why = if r.timed_out { format!("did not finish within {} s", c.check_timeout_sec) } else { format!("failed (exit code {})", r.code.map(|code| code.to_string()).unwrap_or_else(|| "null".into())) };
+                    let output = r.output.trim();
+                    return Ok(fail(format!("Not approved: the check `{}` {} in {}. Nothing was committed.\nLast \
+                        output:\n{}\n\nSend the failure to the worker with request_changes. Use \
+                        skip_check only if the failure is not caused by this task.", c.check_cmd, why, worktree, if output.is_empty() { "(none)" } else { output })));
+                }
+                checked = format!(" Check `{}` passed.", c.check_cmd);
+            } else if !c.check_cmd.is_empty() { checked = " Check skipped.".into(); }
+            let committed = commit_all(dir, &a.commit_message.unwrap_or_else(|| format!("{}\n\nagent-bus task #{} by {}", t.title, t.id, t.worker)))?;
+            let branch = nullable(w.branch.as_deref());
+            let mut note = if committed { format!("Committed on {branch}.") } else { "Nothing to commit.".into() };
+            note.push_str(&checked);
+            let mut status = TaskStatus::Approved;
+            if a.merge && committed {
+                let m = merge_branch(&c.root, branch, &format!("Merge {branch}: task #{} {}", t.id, t.title));
+                if m.ok { status = TaskStatus::Merged; note.push_str(&format!(" Merged into {}.", c.main_branch)); }
+                else { note.push_str(&format!("\n{}\nBranch {branch} keeps the commit; merge it or resolve the conflict in \
+                    the main repo yourself.", m.detail)); }
+            } else if a.merge { status = TaskStatus::Merged; }
+            {
+                let db = c.db();
+                update_task(&db, t.id, &TaskUpdate { status: Some(status), ..Default::default() })?;
+                set_current_task(&db, &t.worker, None)?;
+            }
+            Ok(text(format!("Task #{} → {}. {}", t.id, status.as_str(), note)))
+        }).await
+    }
+
+    #[tool(description = AMEND_TASK_DESCRIPTION)]
+    async fn amend_task(&self, Parameters(a): Parameters<AmendTask>) -> CallToolResult {
+        safe(async {
+            let c = ctx()?;
+            let t = require_task(a.task_id)?;
+            if t.status == TaskStatus::Done { return Ok(fail(format!("Task #{} is already done: put the change in request_changes instead.", t.id))); }
+            if !WORKING_TASK_STATUSES.contains(&t.status) && t.status != TaskStatus::Blocked { return Ok(fail(format!("Task #{} is {}; only a task in progress can be amended.", t.id, t.status.as_str()))); }
+            {
+                let db = c.db();
+                if t.status == TaskStatus::Blocked { update_task(&db, t.id, &TaskUpdate { status: Some(TaskStatus::InProgress), stall_nudges: Some(0), ..Default::default() })?; }
+                post_message(&db, &NewMessage { from: LEAD, to: &t.worker, kind: "task_amended", task_id: Some(t.id), body: &a.note })?;
+            }
+            let sent = deliver(&t.worker).await?;
+            Ok(text(format!("Task #{} updated. {} {}.", t.id, t.worker, if sent { "was told now" } else { "is busy: it will be told when its turn ends, and cannot report done before reading the update" })))
+        }).await
+    }
+
+    #[tool(description = CANCEL_TASK_DESCRIPTION)]
+    async fn cancel_task(&self, Parameters(a): Parameters<CancelTask>) -> CallToolResult {
+        safe(async {
+            Ok(text(
+                cancel_task(&require_task(a.task_id)?, &a.reason).await?,
+            ))
+        })
+        .await
+    }
+
+    #[tool(description = PEEK_WORKER_DESCRIPTION)]
+    async fn peek_worker(&self, Parameters(a): Parameters<PeekWorker>) -> CallToolResult {
+        safe(async {
+            let c = ctx()?;
+            let w = get_agent(&c.db(), &a.worker)?;
+            let pane = w
+                .as_ref()
+                .and_then(|w| w.pane_id.as_deref())
+                .filter(|p| !p.is_empty());
+            if pane.is_none() || !c.tmux.pane_alive(pane) {
+                return Ok(fail(format!("{}'s pane is gone.", a.worker)));
+            }
+            let captured = c.tmux.capture(pane.unwrap(), a.lines as u32)?;
+            Ok(text(captured))
+        })
+        .await
+    }
+
+    #[tool(description = STOP_WORKER_DESCRIPTION)]
+    async fn stop_worker(&self, Parameters(a): Parameters<StopWorker>) -> CallToolResult {
+        safe(async { Ok(text(stop_worker(&a.worker, a.remove_worktree)?)) }).await
+    }
+}
+
+fn short(commit: &str) -> &str {
+    &commit[..commit
+        .char_indices()
+        .nth(10)
+        .map_or(commit.len(), |(i, _)| i)]
+}
+
+fn wait_report(tasks: &[Task], inbox: &[Message], timeout_sec: i64) -> String {
+    let fresh = |t: &Task, kind: &str| {
+        inbox
+            .iter()
+            .any(|m| m.task_id == Some(t.id) && m.kind == kind)
+    };
+    let mut lines = Vec::new();
+    if tasks.is_empty() {
+        lines.push("No tasks are running.".into());
+    }
+    for t in tasks {
+        if t.status == TaskStatus::Done && fresh(t, "task_done") {
+            lines.push(format!(
+                "✔ Task #{} \"{}\" ({}) is done and needs review.\nWorker summary:\n{}",
+                t.id,
+                t.title,
+                t.worker,
+                t.summary.as_deref().unwrap_or("(none)")
+            ));
+        } else if t.status == TaskStatus::Blocked && fresh(t, "task_blocked") {
+            let question = inbox
+                .iter()
+                .rev()
+                .find(|m| m.task_id == Some(t.id) && m.kind == "task_blocked")
+                .map(|m| m.body.as_str())
+                .unwrap_or("(see read_inbox)");
+            lines.push(format!(
+                "⚠ Task #{} \"{}\" ({}) is blocked. Question: {}",
+                t.id, t.title, t.worker, question
+            ));
+        }
+    }
+    let chat = inbox
+        .iter()
+        .filter(|m| m.kind != "task_done" && m.kind != "task_blocked")
+        .cloned()
+        .collect::<Vec<_>>();
+    if !chat.is_empty() {
+        lines.push(format!("Messages:\n{}", fmt_messages(&chat)));
+    }
+    let pending = tasks
+        .iter()
+        .filter(|t| {
+            (t.status == TaskStatus::Done && !fresh(t, "task_done"))
+                || (t.status == TaskStatus::Blocked && !fresh(t, "task_blocked"))
+        })
+        .map(|t| format!("#{} ({})", t.id, t.status.as_str()))
+        .collect::<Vec<_>>();
+    if !pending.is_empty() {
+        lines.push(format!(
+            "Still waiting for you: {}. Review or answer them.",
+            pending.join(", ")
+        ));
+    }
+    if inbox.is_empty()
+        && tasks
+            .iter()
+            .any(|t| WORKING_TASK_STATUSES.contains(&t.status))
+    {
+        lines.push(format!(
+            "{timeout_sec}s passed with no new event. Call wait_for_tasks again (or \
+            peek_worker to check progress)."
+        ));
+    }
+    let status = tasks.iter().map(fmt_task).collect::<Vec<_>>().join("\n");
+    lines.push(format!(
+        "\nStatus:\n{}",
+        if status.is_empty() { "(none)" } else { &status }
+    ));
+    lines.join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_formats_only_fresh_events_as_new() {
+        let mut t = Task {
+            id: 1,
+            title: "Example".into(),
+            brief: String::new(),
+            worker: "codex-1".into(),
+            status: TaskStatus::Done,
+            base_commit: String::new(),
+            summary: Some("Changed a file".into()),
+            feedback: None,
+            review_round: 0,
+            stall_nudges: 0,
+            review_tree: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let m = Message {
+            id: 1,
+            from_agent: "codex-1".into(),
+            to_agent: LEAD.into(),
+            kind: "task_done".into(),
+            task_id: Some(1),
+            body: "Changed a file".into(),
+            created_at: String::new(),
+            delivered_at: None,
+            read_at: None,
+        };
+        assert_eq!(
+            wait_report(&[], &[], WAIT_TIMEOUT_SEC),
+            "No tasks are running.\n\n\nStatus:\n(none)"
+        );
+        assert_eq!(
+            wait_report(std::slice::from_ref(&t), std::slice::from_ref(&m), 5),
+            "✔ Task #1 \"Example\" (codex-1) is done and needs review.\nWorker \
+            summary:\nChanged a file\n\n\nStatus:\n#1 [done] Example → codex-1 (review \
+            round 0)"
+        );
+        assert_eq!(
+            wait_report(std::slice::from_ref(&t), &[], 5),
+            "Still waiting for you: #1 (done). Review or answer them.\n\n\nStatus:\n#1 \
+            [done] Example → codex-1 (review round 0)"
+        );
+        t.status = TaskStatus::InProgress;
+        assert!(wait_report(std::slice::from_ref(&t), &[], 5)
+            .starts_with("5s passed with no new event."));
+        t.status = TaskStatus::Blocked;
+        let question = Message {
+            kind: "task_blocked".into(),
+            body: "Which file?".into(),
+            ..m
+        };
+        assert!(wait_report(&[t], &[question], 5)
+            .starts_with("⚠ Task #1 \"Example\" (codex-1) is blocked. Question: Which file?"));
+    }
+}
