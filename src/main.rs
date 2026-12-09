@@ -18,19 +18,23 @@ fn help() -> String {
         r#"agent-bus {version}: a Claude Code lead delegates to Codex CLI workers in tmux, then reviews and merges their work.
 
 Usage (run inside your project's git repository):
-  agent-bus up [--max-workers 3] [--max-rounds 3] [--session NAME] [--no-attach] [--safe] [--check CMD]
-        Open the tmux session. The left pane is the Claude lead; Codex workers appear on the right.
+  agent-bus up [--max-workers 3] [--max-rounds 3] [--session NAME] [--no-attach] [--safe] [--check CMD] [--layout background|split]
+        Open the tmux session: Claude in `lead`, Codex in a background `workers` window (default).
+        --layout split: put workers beside the lead. F2 toggles lead/workers when available.
         Agents run without permission prompts or sandbox unless --safe is given.
         --check CMD: shell command run in the worker's worktree before a task is merged (e.g. "npm test");
         the merge is refused when it fails.
-  agent-bus status
-        Show agents and tasks.
+  agent-bus status [--line]
+        Show agents and tasks, or a compact worker status line for tmux.
+  agent-bus view [lead|workers]
+        Select and attach to a window (default: workers).
   agent-bus down [--remove-worktrees]
         Close the tmux session (optionally remove worker worktrees and merged branches).
   agent-bus --version
 
 Environment (read by `up`):
   AGENT_BUS_SAFE_MODE=1     same as --safe
+  AGENT_BUS_LAYOUT          background (default) or split; same as --layout
   AGENT_BUS_CODEX_BIN       default: codex
   AGENT_BUS_CODEX_ARGS      default: "{BYPASS_CODEX_ARGS}" ("{SAFE_CODEX_ARGS}" with --safe)
   AGENT_BUS_CLAUDE_BIN      default: claude
@@ -52,7 +56,12 @@ async fn dispatch(args: &[String]) -> anyhow::Result<()> {
     let rest = args.get(1..).unwrap_or_default();
     match cmd {
         Some("up") => commands::up::up(rest),
+        Some("status") if commands::args::flag(rest, "--line") => {
+            commands::status::status_line();
+            Ok(())
+        }
         Some("status") => commands::status::status(),
+        Some("view") => commands::view::view(rest),
         Some("down") => commands::down::down(rest),
         Some("mcp") => mcp::server::run_mcp().await,
         Some("hook") => commands::internal::hook(rest).await,
@@ -158,6 +167,7 @@ mod tests {
         for name in [
             "up",
             "status",
+            "view",
             "down",
             "mcp",
             "hook",
@@ -168,6 +178,7 @@ mod tests {
             "mark-stopped",
             "--version",
             "AGENT_BUS_SAFE_MODE",
+            "AGENT_BUS_LAYOUT",
             "AGENT_BUS_CODEX_BIN",
             "AGENT_BUS_CODEX_ARGS",
             "AGENT_BUS_CLAUDE_BIN",

@@ -160,7 +160,7 @@ exec "${{SHELL:-bash}}"
 
 pub fn launch_worker(agent: &Agent) -> anyhow::Result<String> {
     let c = ctx()?;
-    let (cli, codex_bin, codex_args, path_env, trust, target) = {
+    let (cli, codex_bin, codex_args, path_env, trust, target, layout, session) = {
         let db = c.db();
         (
             db::require_meta(&db, "cli")?,
@@ -170,6 +170,8 @@ pub fn launch_worker(agent: &Agent) -> anyhow::Result<String> {
                 .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default()),
             db::get_meta(&db, "codex_trust")?.as_deref().unwrap_or("1") == "1",
             db::get_meta(&db, "lead_pane")?,
+            db::get_meta(&db, "layout")?.unwrap_or_else(|| "split".into()),
+            db::get_meta(&db, "session")?,
         )
     };
     let script = worker_script(
@@ -205,6 +207,14 @@ pub fn launch_worker(agent: &Agent) -> anyhow::Result<String> {
         {
             c.tmux.respawn(pane, worktree(agent)?, &command)?;
             return Ok(pane.to_owned());
+        }
+        if layout == "background" {
+            let session = session.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("Missing meta.session. Start agents through `agent-bus up`.")
+            })?;
+            return c
+                .tmux
+                .spawn_in_window(session, "workers", worktree(agent)?, &command);
         }
         let target = target
             .filter(|s| !s.is_empty())

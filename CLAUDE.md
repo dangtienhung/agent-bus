@@ -30,7 +30,9 @@ REAL_CODEX=$(command -v codex) cargo test --test e2e  # also validate generated 
 
 **One MCP process per agent, no daemon.** Claude and each Codex spawn their own `agent-bus mcp`. `AGENT_NAME` selects the tool set (`mcp/server.rs`); `AGENT_BUS_DIR` points at `.agent-bus/`. Shared state goes **only** through SQLite (WAL + `busy_timeout`). The context is cached per process with `OnceLock`; its database connection is behind a `Mutex`. Never keep state in memory that another agent needs, and never hold `Ctx::db()`'s guard across `.await`.
 
-**The `meta` table is the session config**, written once by `commands/up.rs`: `root`, `main_branch`, the absolute `cli` path, `codex_args`, `path_env`, `tmux_socket`, `lead_pane`, etc. Code running under Codex (MCP server, `notify` hook) has a filtered env and no `$TMUX`, so it reads `meta`, and `infra/tmux.rs` always talks to the saved socket (`-S`).
+**The `meta` table is the session config**, written once by `commands/up.rs`: `root`, `main_branch`, the absolute `cli` path, `codex_args`, `path_env`, `tmux_socket`, `lead_pane`, `layout`, etc. Code running under Codex (MCP server, `notify` hook) has a filtered env and no `$TMUX`, so it reads `meta`, and `infra/tmux.rs` always talks to the saved socket (`-S`).
+
+**Layouts:** `up --layout background|split` / `AGENT_BUS_LAYOUT` defaults to background: a full-width `lead` window and detached, tiled worker panes in `workers`; missing `meta.layout` means legacy split. F2 / `agent-bus view` selects windows; the status bar polls `status --line`.
 
 **`meta.cli` is the absolute path of the running binary (`context::self_exe()`).** It is baked into `run/lead.sh`, `run/codex-N.sh`, `claude-mcp.json` and hook commands. Generated commands invoke the binary directly. After a code change, rebuild and restart running agents so they use the new build.
 
