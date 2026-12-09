@@ -49,6 +49,16 @@ Dependencies point one way: `commands`, `mcp`, `hooks` → `core` → `infra`; `
 
 The `meta` table holds the session configuration written once by `up`: repo root, main branch, worker and review limits, the absolute path of the running binary (`context::self_exe()`, stored as `meta.cli`), Codex arguments, `PATH`, the project check command, and the tmux socket. Processes started by Codex run with a filtered environment and without `$TMUX`, so they read everything from `meta` and talk to tmux through the saved socket. Generated scripts, hook commands and MCP clients invoke the binary directly.
 
+### Run mode
+
+`agent-bus run "<goal>"` or `agent-bus run --spec FILE` starts the same session as `up`, with the goal as the lead's first prompt. The run prompt tells the lead to continue without user questions, record assumptions, and finish with `finish_run`. The `meta` table stores `run_goal`, `run_status` (`running`, `succeeded`, `failed`, `needs_human`), `run_started_at`, `run_budget_min`, `run_mode` (`merge` or `pr`) and `run_base_branch`.
+
+The goal is copied to `.agent-bus/run/goal.md`. The Claude Stop hook regenerates `.agent-bus/run/progress.md` from database state after every lead turn; the existing message handling blocks stopping when notices need attention. `agent-bus status --progress` prints that progress file. `agent-bus run --resume` restarts the last run's lead with the saved goal and progress, keeping its original start time and budget.
+
+`--run-budget-min N` / `AGENT_BUS_RUN_BUDGET_MIN` defaults to 240 minutes; `0` disables it. Once elapsed time exceeds the budget, `wait_for_tasks` posts one unread notice asking the lead to wrap up with `needs_human`. This uses the existing edge-triggered wait: the unread notice returns control to the lead once, rather than making every subsequent wait return because the run remains over budget.
+
+`finish_run` takes `status` (`succeeded`, `failed` or `needs_human`) and `summary`, refuses success while tasks are open, updates `run_status`, and writes `.agent-bus/run/report.md`. In default `merge` mode, approved tasks merge into the current branch. `--pr` requires a clean working tree and creates `agent-bus/run-<UTC timestamp>` from the current branch; approved tasks merge there. On `succeeded`, `finish_run` pushes that branch and opens one pull request using `gh`, requiring a git remote.
+
 ## tmux layout
 
 `up --layout background|split` (or `AGENT_BUS_LAYOUT`) saves `meta.layout`, defaulting to `background`. Missing layout metadata means `split` for older sessions. The lead starts in a window named `lead`. In background mode, workers use detached `new-window` / `split-window` calls in a separate `workers` window with a tiled layout; launches never select that window. Split mode keeps workers beside the lead with the `main-vertical` layout. A missing workers window is recreated on the next launch. Window and session names use exact tmux targets.

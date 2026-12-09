@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `agent-bus run "<goal>"` / `agent-bus run --spec FILE` starts an unattended run; `agent-bus run --resume` restarts its lead with the saved goal and progress, keeping the original start time and budget.
+- `--pr` run mode requires a clean working tree, merges approved tasks into a new `agent-bus/run-<UTC timestamp>` branch, and pushes it and opens one pull request on success (requires a git remote and `gh`).
+- `--run-budget-min N` / `AGENT_BUS_RUN_BUDGET_MIN` (default 240, `0` disables): `wait_for_tasks` tells the lead once to wrap up with `needs_human` when the run exceeds its budget.
+- `finish_run` lead tool records `succeeded`, `failed` or `needs_human` with a summary and writes `.agent-bus/run/report.md`; success is refused while tasks are open.
+- `.agent-bus/run/goal.md` saves the goal; `.agent-bus/run/progress.md` is regenerated after every lead turn and printed by `agent-bus status --progress`.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added

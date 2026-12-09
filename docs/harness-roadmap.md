@@ -22,6 +22,8 @@ than one vendor.
 
 ## Phase 1: unattended runs
 
+Phase 1 items are implemented in Unreleased.
+
 A run is one goal pursued until it is done, fails, or needs a person. Nobody has to sit in the lead pane.
 
 - `agent-bus run "<goal>"` or `agent-bus run --spec SPEC.md` starts a session like `up` and gives the lead
