@@ -75,6 +75,80 @@ fn check_merge(t: &Task, worktree: &Path, tree: &str) -> anyhow::Result<MergeChe
     })
 }
 
+fn acceptance_section(heading: &str, criteria: &[String]) -> String {
+    if criteria.is_empty() {
+        return String::new();
+    }
+    let numbered = criteria
+        .iter()
+        .enumerate()
+        .map(|(i, criterion)| format!("{}. {criterion}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("\n\n{heading}\n{numbered}")
+}
+
+struct OverlapTask {
+    id: i64,
+    worker: String,
+    base_commit: String,
+    worktree: String,
+}
+
+fn overlap_tasks(db: &Db, task_id: i64) -> anyhow::Result<Vec<OverlapTask>> {
+    let mut tasks = Vec::new();
+    for other in list_tasks(
+        db,
+        &TaskQuery {
+            statuses: OPEN_TASK_STATUSES,
+            ..Default::default()
+        },
+    )? {
+        if other.id == task_id {
+            continue;
+        }
+        let Some(worktree) = get_agent(db, &other.worker)
+            .ok()
+            .flatten()
+            .and_then(|worker| worker.worktree)
+            .filter(|dir| !dir.is_empty())
+        else {
+            continue;
+        };
+        tasks.push(OverlapTask {
+            id: other.id,
+            worker: other.worker,
+            base_commit: other.base_commit,
+            worktree,
+        });
+    }
+    Ok(tasks)
+}
+
+fn overlap_warnings(tasks: Vec<OverlapTask>, files: &[String]) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    let mut warnings = String::new();
+    for other in tasks {
+        let dir = Path::new(&other.worktree);
+        let other_files =
+            snapshot_tree(dir).and_then(|tree| changed_files(dir, &other.base_commit, &tree));
+        let Ok(other_files) = other_files else {
+            continue;
+        };
+        let overlaps = files
+            .iter()
+            .filter(|path| other_files.contains(path))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if !overlaps.is_empty() {
+            warnings.push_str(&format!("\nOverlap with task #{} ({}): {}. Merge one first, then request_changes with update_base on the other.", other.id, other.worker, overlaps.join(", ")));
+        }
+    }
+    warnings
+}
+
 #[tool_router(router = lead_router, vis = "pub(super)")]
 impl BusServer {
     #[tool(description = DELEGATE_TASK_DESCRIPTION)]
@@ -119,13 +193,22 @@ impl BusServer {
                         (agent.name, base, " (new worker)")
                     }
                 };
+            let brief = format!(
+                "{}{}",
+                a.brief,
+                acceptance_section(
+                    "## Acceptance criteria",
+                    a.acceptance.as_deref().unwrap_or_default()
+                )
+            );
             let id = {
                 let db = c.db();
                 let id = create_task(
                     &db,
                     &NewTask {
                         title: &a.title,
-                        brief: &a.brief,
+                        brief: &brief,
+                        acceptance: a.acceptance.as_deref(),
                         worker: &agent_name,
                         base: &base,
                     },
@@ -273,10 +356,22 @@ impl BusServer {
             let tree = snapshot_tree(dir)?;
             let d = tree_diff(dir, from, &tree, a.max_chars as usize, a.files.as_deref())?;
             let merge = check_merge(&t, dir, &tree)?;
+            let acceptance = t
+                .acceptance
+                .as_deref()
+                .map(serde_json::from_str::<Vec<String>>)
+                .transpose()?
+                .unwrap_or_default();
+            let acceptance = acceptance_section(
+                "Acceptance criteria (check each before approve_task):",
+                &acceptance,
+            );
+            let others = overlap_tasks(&c.db(), t.id)?;
+            let overlaps = overlap_warnings(others, &d.files);
             let head = format!(
                 "Task #{} \"{}\": worker {}, status {}, round {}\nWorktree (read files / run \
-                tests here): {}\nComparing: {}\n{}\n\nWorker summary:\n{}\n\nChanged files \
-                ({}):\n{}",
+                tests here): {}\nComparing: {}\n{}{}\n\nWorker summary:\n{}\n\nChanged files \
+                ({}):\n{}{}",
                 t.id,
                 t.title,
                 t.worker,
@@ -285,13 +380,15 @@ impl BusServer {
                 worktree,
                 label,
                 merge.line,
+                acceptance,
                 t.summary.as_deref().unwrap_or("(none)"),
                 d.files.len(),
                 if d.stat.is_empty() {
                     "(no changes)\n"
                 } else {
                     &d.stat
-                }
+                },
+                overlaps
             );
             if a.files.as_ref().is_none_or(|files| files.is_empty())
                 && d.total_chars > INLINE_DIFF_CHARS
@@ -802,8 +899,140 @@ mod tests {
     use super::*;
 
     #[test]
+    fn acceptance_sections_are_numbered_and_optional() {
+        let criteria = vec![
+            "The command succeeds".into(),
+            "Must not delete user files".into(),
+        ];
+        assert_eq!(
+            acceptance_section("## Acceptance criteria", &criteria),
+            "\n\n## Acceptance criteria\n1. The command succeeds\n2. Must not delete user files"
+        );
+        assert_eq!(acceptance_section("Acceptance criteria (check each before approve_task):", &criteria),
+            "\n\nAcceptance criteria (check each before approve_task):\n1. The command succeeds\n2. Must not delete user files");
+        assert_eq!(acceptance_section("## Acceptance criteria", &[]), "");
+        let args: DelegateTask = serde_json::from_value(serde_json::json!({
+            "title": "Task", "brief": "Original instructions"
+        }))
+        .unwrap();
+        assert!(args.acceptance.is_none());
+        assert_eq!(
+            format!(
+                "{}{}",
+                args.brief,
+                acceptance_section(
+                    "## Acceptance criteria",
+                    args.acceptance.as_deref().unwrap_or_default()
+                )
+            ),
+            "Original instructions"
+        );
+    }
+
+    #[test]
+    fn overlaps_only_include_other_open_tasks_and_preserve_the_index() {
+        use crate::infra::shell::{must, RunOptions};
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            must(
+                "git",
+                args,
+                &RunOptions {
+                    cwd: Some(&repo),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "user.name", "t"]);
+        fs::write(repo.join("shared.txt"), "old").unwrap();
+        fs::write(repo.join("deleted.txt"), "old").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "initial"]);
+        let base = head(&repo).unwrap();
+        fs::write(repo.join("shared.txt"), "staged").unwrap();
+        git(&["add", "shared.txt"]);
+        fs::write(repo.join("shared.txt"), "unstaged").unwrap();
+        fs::remove_file(repo.join("deleted.txt")).unwrap();
+        fs::write(repo.join("new.txt"), "untracked").unwrap();
+        let index_before = fs::read(repo.join(".git/index")).unwrap();
+        let status_before = git(&["status", "--porcelain"]);
+        let db = open_db(&temp.path().join("bus")).unwrap();
+        for (worker, worktree) in [
+            ("codex-1", Some(repo.as_path())),
+            ("codex-2", Some(repo.as_path())),
+            ("no-worktree", None),
+            ("missing", Some(temp.path().join("missing").as_path())),
+            ("not-git", Some(temp.path())),
+        ] {
+            db.execute(
+                "INSERT INTO agents(name, role, worktree) VALUES(?, 'worker', ?)",
+                rusqlite::params![worker, worktree.map(|path| path.to_string_lossy())],
+            )
+            .unwrap();
+        }
+        let task = |worker, base: &str, status| {
+            let id = create_task(
+                &db,
+                &NewTask {
+                    title: "Task",
+                    brief: "Brief",
+                    worker,
+                    base,
+                    acceptance: None,
+                },
+            )
+            .unwrap();
+            update_task(
+                &db,
+                id,
+                &TaskUpdate {
+                    status: Some(status),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            get_task(&db, id).unwrap().unwrap()
+        };
+        let current = task("codex-1", &base, TaskStatus::Done);
+        let mut open = Vec::new();
+        for &status in OPEN_TASK_STATUSES {
+            open.push(task("codex-2", &base, status));
+        }
+        for status in [
+            TaskStatus::Cancelled,
+            TaskStatus::Merged,
+            TaskStatus::Approved,
+        ] {
+            task("codex-2", &base, status);
+        }
+        for worker in ["unknown", "no-worktree", "missing", "not-git"] {
+            task(worker, &base, TaskStatus::InProgress);
+        }
+        task("codex-2", "invalid-base", TaskStatus::InProgress);
+        let files = ["shared.txt", "deleted.txt", "new.txt", "current-only.txt"].map(str::to_owned);
+        let others = overlap_tasks(&db, current.id).unwrap();
+        drop(db); // Git checks only need owned metadata, even after the connection is closed.
+        let actual = overlap_warnings(others, &files);
+        let mut expected = String::new();
+        for other in open {
+            expected.push_str(&format!("\nOverlap with task #{} (codex-2): shared.txt, deleted.txt, new.txt. Merge one first, then request_changes with update_base on the other.", other.id));
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(overlap_warnings(Vec::new(), &[]), "");
+        assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index_before);
+        assert_eq!(git(&["status", "--porcelain"]), status_before);
+    }
+
+    #[test]
     fn wait_formats_only_fresh_events_as_new() {
         let mut t = Task {
+            acceptance: None,
             id: 1,
             title: "Example".into(),
             brief: String::new(),

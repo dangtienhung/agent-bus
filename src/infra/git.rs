@@ -264,6 +264,20 @@ pub fn object_exists(dir: &Path, rev: &str) -> bool {
     )
     .ok
 }
+pub fn changed_files(dir: &Path, from: &str, to: &str) -> anyhow::Result<Vec<String>> {
+    Ok(must(
+        "git",
+        &["--literal-pathspecs", "diff", "--name-only", from, to],
+        &RunOptions {
+            cwd: Some(dir),
+            ..Default::default()
+        },
+    )?
+    .split('\n')
+    .filter(|line| !line.is_empty())
+    .map(str::to_owned)
+    .collect())
+}
 pub fn tree_diff(
     dir: &Path,
     from: &str,
@@ -280,15 +294,7 @@ pub fn tree_diff(
         &["--literal-pathspecs", "diff", "--stat=120", from, to],
         &opts,
     )?;
-    let files = must(
-        "git",
-        &["--literal-pathspecs", "diff", "--name-only", from, to],
-        &opts,
-    )?
-    .split('\n')
-    .filter(|line| !line.is_empty())
-    .map(str::to_owned)
-    .collect();
+    let files = changed_files(dir, from, to)?;
     let mut args = vec!["--literal-pathspecs", "diff", from, to];
     if let Some(only) = only.filter(|paths| !paths.is_empty()) {
         args.push("--");
