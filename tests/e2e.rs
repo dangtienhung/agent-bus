@@ -103,6 +103,7 @@ impl Harness {
         let mut cmd = Command::new(program);
         cmd.current_dir(cwd)
             .envs(self.env.iter().cloned())
+            .env_remove("AGENT_BUS_LAYOUT")
             .env_remove("TMUX");
         cmd
     }
@@ -315,7 +316,15 @@ async fn scenario(h: &Harness) {
     h.git(&["add", "."]);
     h.git(&["commit", "-qm", "init"]);
 
+    step("status --line is silent without a database");
+    let line = h.cli(&["status", "--line"]);
+    assert!(line.status.success());
+    assert!(line.stdout.is_empty() && line.stderr.is_empty());
+    assert!(!h.repo.join(".agent-bus/bus.db").exists());
+
     step("agent-bus up");
+    // Keep key-binding checks independent of the user's tmux config.
+    h.tmux(&["-f", "/dev/null", "new-session", "-d", "-s", "bootstrap"]);
     let up = h.cli(&[
         "up",
         "--no-attach",
@@ -327,7 +336,15 @@ async fn scenario(h: &Harness) {
         CHECK,
     ]);
     assert!(up.status.success(), "{}", stderr(&up));
+    h.tmux(&["kill-session", "-t", "=bootstrap"]);
     println!("{}", stdout(&up).trim());
+    assert_eq!(stdout(&h.cli(&["status", "--line"])), "");
+    assert_eq!(
+        h.tmux(&["show-option", "-v", "-t", SESSION, "@agent_bus"])
+            .trim(),
+        "1"
+    );
+    has!(h.tmux(&["list-keys", "-T", "root", "F2"]), "#{@agent_bus}");
     has!(read(h.repo.join(".git/info/exclude")), ".agent-bus/");
     wait_for(
         || h.repo.join(".agent-bus/bus.db").exists() && h.agent("lead", "pane_id").is_some(),
@@ -421,9 +438,44 @@ async fn scenario(h: &Harness) {
         );
     }
     fs::remove_file(wt.join(".fake-codex-args")).unwrap();
-    let layout = h.tmux(&["list-panes", "-t", SESSION, "-F", "#{pane_id} #{@agent}"]);
+    let layout = h.tmux(&[
+        "list-panes",
+        "-s",
+        "-t",
+        SESSION,
+        "-F",
+        "#{pane_id} #{@agent} #{window_name}",
+    ]);
     println!("  panes:\n    {}", layout.trim().replace('\n', "\n    "));
     has!(layout, "codex-1");
+    has!(layout, &format!("{worker_pane} codex-1 workers"));
+    assert_eq!(
+        h.tmux(&["list-panes", "-t", "=abtest:=lead", "-F", "#{pane_id}"])
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(
+        h.tmux(&["display-message", "-p", "-t", "=abtest:", "#{window_name}"])
+            .trim(),
+        "lead"
+    );
+    has!(stdout(&h.cli(&["status", "--line"])), "codex-1 ● busy #1");
+    let binding = h.tmux(&["list-keys", "-T", "root", "F2"]);
+    let toggle = h.tmp.path().join("toggle.tmux");
+    fs::write(&toggle, binding.split_once(" F2 ").unwrap().1).unwrap();
+    h.tmux(&["source-file", "-t", &lead_pane, toggle.to_str().unwrap()]);
+    assert_eq!(
+        h.tmux(&["display-message", "-p", "-t", "=abtest:", "#{window_name}"])
+            .trim(),
+        "workers"
+    );
+    h.tmux(&["source-file", "-t", &worker_pane, toggle.to_str().unwrap()]);
+    assert_eq!(
+        h.tmux(&["display-message", "-p", "-t", "=abtest:", "#{window_name}"])
+            .trim(),
+        "lead"
+    );
 
     step("Worker codex-1 gets the task, works, report_done");
     let mut worker = h.client("codex-1").await;
@@ -894,6 +946,15 @@ async fn scenario(h: &Harness) {
 
     step("A second exit on the same task reports again; a missing pane is replaced");
     h.tmux(&["kill-pane", "-t", &worker_pane]);
+    assert_eq!(
+        h.tmux(&["list-windows", "-t", SESSION, "-F", "#{window_name}"])
+            .trim(),
+        "lead"
+    );
+    has!(
+        stdout(&h.cli(&["status", "--line"])),
+        "codex-1 ✕ stopped #3"
+    );
     out = call!(lead, "wait_for_tasks", {"timeout_sec": 5});
     has!(out, "codex-1 stopped while task #3");
     let stopped: i64 = state
@@ -915,6 +976,17 @@ async fn scenario(h: &Harness) {
     has!(out, "It will pick up task #3");
     let replacement = h.agent("codex-1", "pane_id").unwrap();
     assert_ne!(replacement, worker_pane);
+    assert_eq!(
+        h.tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            &replacement,
+            "#{window_name}"
+        ])
+        .trim(),
+        "workers"
+    );
     h.pane_has(&replacement, "CODEX started", "missing pane replaced")
         .await;
 
@@ -969,6 +1041,23 @@ async fn scenario(h: &Harness) {
     assert!(h.cli(&["mark-stopped", "codex-1"]).status.success());
     out = call!(lead, "delegate_task", {"title": "Avoid open task", "brief": "Use a different worker because the stopped worker still holds an open task."});
     has!(out, "Task #5 assigned to codex-2 (new worker)");
+    let second = h.agent("codex-2", "pane_id").unwrap();
+    assert_eq!(
+        h.tmux(&["display-message", "-p", "-t", &second, "#{window_name}"])
+            .trim(),
+        "workers"
+    );
+    assert_eq!(
+        h.tmux(&["list-panes", "-t", "=abtest:=lead", "-F", "#{pane_id}"])
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(
+        h.tmux(&["display-message", "-p", "-t", "=abtest:", "#{window_name}"])
+            .trim(),
+        "lead"
+    );
     out = call!(lead, "stop_worker", {"worker": "codex-2", "remove_worktree": true});
     has!(out, "Stopped codex-2");
     out = call!(lead, "cancel_task", {"task_id": 4});
@@ -1007,5 +1096,115 @@ async fn scenario(h: &Harness) {
         .unwrap()
         .status
         .success());
+    step("Split layout preserves pane replacement, old metadata and the user's F2 binding");
+    h.tmux(&["-f", "/dev/null", "new-session", "-d", "-s", "bootstrap"]);
+    h.tmux(&["bind-key", "-n", "F2", "display-message", "my F2"]);
+    let up = h.cli(&[
+        "up",
+        "--no-attach",
+        "--session",
+        SESSION,
+        "--layout",
+        "split",
+    ]);
+    assert!(up.status.success(), "{}", stderr(&up));
+    has!(stdout(&up), "F2 was left alone");
+    lacks!(stdout(&up), "Use F2");
+    lacks!(stdout(&up), "agent-bus view [lead|workers]");
+    has!(h.tmux(&["list-keys", "-T", "root", "F2"]), "my F2");
+    h.tmux(&["kill-session", "-t", "=bootstrap"]);
+    wait_for(
+        || h.agent("lead", "status").as_deref() == Some("idle"),
+        "split lead registers",
+    )
+    .await;
+    let mut lead = h.client("lead").await;
+    let out = call!(lead, "delegate_task", {"title": "Split compatibility", "brief": "Check worker layout."});
+    has!(out, "assigned to codex-5");
+    let split_pane = h.agent("codex-5", "pane_id").unwrap();
+    assert_eq!(
+        h.tmux(&["list-windows", "-t", SESSION, "-F", "#{window_name}"])
+            .trim(),
+        "lead"
+    );
+    assert_eq!(
+        h.tmux(&["list-panes", "-t", "=abtest:=lead", "-F", "#{pane_id}"])
+            .lines()
+            .count(),
+        2
+    );
+    h.tmux(&["kill-pane", "-t", &split_pane]);
+    let db = Connection::open(h.repo.join(".agent-bus/bus.db")).unwrap();
+    db.execute("DELETE FROM meta WHERE key = 'layout'", [])
+        .unwrap();
+    call!(lead, "restart_worker", {"worker": "codex-5"});
+    assert_ne!(h.agent("codex-5", "pane_id").unwrap(), split_pane);
+    assert_eq!(
+        h.tmux(&["list-panes", "-t", "=abtest:=lead", "-F", "#{pane_id}"])
+            .lines()
+            .count(),
+        2
+    );
+    let missing = h.cli(&["view", "workers"]);
+    assert!(!missing.status.success());
+    has!(stderr(&missing), "Window 'workers' does not exist");
+    lead.close().await.unwrap();
+    assert!(h.cli(&["down", "--remove-worktrees"]).status.success());
+    let missing = h.cli(&["view", "lead"]);
+    assert!(!missing.status.success());
+    has!(stderr(&missing), "is not running");
+
+    step("Optional tmux UI failures still reach attach and do not advertise F2");
+    let shim_dir = h.tmp.path().join("tmux-shim");
+    fs::create_dir(&shim_dir).unwrap();
+    let shim = shim_dir.join("tmux");
+    let real_tmux = h.sh("bash", &["-c", "command -v tmux"], &h.repo);
+    fs::write(&shim, format!(r#"#!/bin/sh
+case "$*" in
+  *bind-key*) touch "$0.bind-called"; echo 'unsupported command block' >&2; exit 1 ;;
+  *'@agent_bus'*)
+    if [ "$AGENT_BUS_TEST_MARKER_FAIL" = 1 ]; then echo 'unsupported session marker' >&2; exit 1; fi ;;
+  *status-right*|*status-interval*) echo 'unsupported status option' >&2; exit 1 ;;
+  *attach-session*) touch "$0.attached"; exit 0 ;;
+esac
+exec '{}' "$@"
+"#, real_tmux.trim().replace('\'', "'\"'\"'"))).unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    for marker_fails in [false, true] {
+        h.tmux(&["-f", "/dev/null", "new-session", "-d", "-s", "bootstrap"]);
+        let up = h
+            .command(&h.binary, &h.repo)
+            .args(["up", "--session", SESSION])
+            .env(
+                "PATH",
+                format!("{}:{}", shim_dir.display(), std::env::var("PATH").unwrap()),
+            )
+            .env(
+                "AGENT_BUS_TEST_MARKER_FAIL",
+                if marker_fails { "1" } else { "0" },
+            )
+            .output()
+            .unwrap();
+        assert!(up.status.success(), "{}", stderr(&up));
+        has!(stderr(&up), "Could not set up the tmux status line");
+        has!(stderr(&up), "Could not set up the tmux F2 toggle");
+        lacks!(stdout(&up), "Use F2");
+        has!(stdout(&up), "Use `agent-bus view [lead|workers]`");
+        assert!(
+            shim.with_extension("attached").exists(),
+            "up must continue to attach"
+        );
+        assert_eq!(
+            shim.with_extension("bind-called").exists(),
+            !marker_fails,
+            "skip F2 binding if the session marker fails"
+        );
+        h.tmux(&["kill-session", "-t", "=bootstrap"]);
+        assert!(h.cli(&["down"]).status.success());
+        fs::remove_file(shim.with_extension("attached")).unwrap();
+        if !marker_fails {
+            fs::remove_file(shim.with_extension("bind-called")).unwrap();
+        }
+    }
     println!("\n✅ E2E PASSED");
 }

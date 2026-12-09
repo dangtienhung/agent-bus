@@ -8,7 +8,7 @@ agent-bus has no daemon. Each agent (the Claude lead and every Codex worker) spa
 Cargo.toml          crate metadata and version
 src/
   main.rs           binary entry: argv dispatch, help, error and hook-panic handling
-  commands/         user commands (up, status, down) and internal ones (hook, register-lead, mark-stopped)
+  commands/         user commands (up, status, view, down) and internal ones (hook, register-lead, mark-stopped)
   core/             session state and domain logic
     db.rs             SQLite schema, types and queries (rusqlite)
     context.rs        per-process session context and state-directory paths
@@ -48,6 +48,14 @@ Dependencies point one way: `commands`, `mcp`, `hooks` → `core` → `infra`; `
 
 The `meta` table holds the session configuration written once by `up`: repo root, main branch, worker and review limits, the absolute path of the running binary (`context::self_exe()`, stored as `meta.cli`), Codex arguments, `PATH`, the project check command, and the tmux socket. Processes started by Codex run with a filtered environment and without `$TMUX`, so they read everything from `meta` and talk to tmux through the saved socket. Generated scripts, hook commands and MCP clients invoke the binary directly.
 
+## tmux layout
+
+`up --layout background|split` (or `AGENT_BUS_LAYOUT`) saves `meta.layout`, defaulting to `background`. Missing layout metadata means `split` for older sessions. The lead starts in a window named `lead`. In background mode, workers use detached `new-window` / `split-window` calls in a separate `workers` window with a tiled layout; launches never select that window. Split mode keeps workers beside the lead with the `main-vertical` layout. A missing workers window is recreated on the next launch. Window and session names use exact tmux targets.
+
+Sessions have `@agent_bus=1`. F2 is bound only when unbound or already owned by agent-bus, and toggles between `lead` and `workers` (showing a message when no workers exist). The server-wide binding checks `@agent_bus` and sends F2 through in other sessions. User tmux config files are never changed. `agent-bus view [lead|workers]` selects a window through the saved socket, then attaches or switches the client. In split mode there is no separate workers window.
+
+The session's status bar runs the absolute binary with `AGENT_BUS_DIR` and `status --line` every two seconds. This command opens the existing database read-only with a short busy timeout, queries live panes once, and prints compact worker states and task numbers. Missing state or read errors produce no output and exit 0; plain `status` keeps its detailed output.
+
 ## Waking agents up
 
 An agent only reacts while it is in a turn, so every agent has a status: `idle`, `busy` or `stopped`.
@@ -69,7 +77,7 @@ assigned ──get_task──► in_progress ──report_done──► done ─
 any open status ──cancel_task / stop_worker──► cancelled
 ```
 
-- `restart_worker` preserves the task, branch, worktree and index, resets `stall_nudges`, regenerates the launch script from current meta, and uses `respawn-pane -k` when the pane exists (otherwise splits from the lead). Optional `codex_args` updates meta for all later launches.
+- `restart_worker` preserves the task, branch, worktree and index, resets `stall_nudges`, regenerates the launch script from current meta, and uses `respawn-pane -k` when the pane exists and is still owned by that worker. Otherwise it creates a pane in the background `workers` window, or splits from the lead in split mode. Optional `codex_args` updates meta for all later launches.
 - `request_changes` is limited by `--max-rounds` (3 by default).
 - The lead answering a blocked task with `send_message` (with `task_id`) moves it back to `in_progress`.
 - `cancel_task` frees the worker, discards its uncommitted changes (`git reset --hard <base> && git clean -fd`) so it can be reused, and tells it to stop. `stop_worker` cancels the worker's open task but keeps its changes.

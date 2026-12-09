@@ -1,6 +1,8 @@
 use crate::infra::shell::{must, run, sleep, RunOptions, RunResult};
 use std::path::Path;
 
+pub const PANE_BORDER_FORMAT: &str = " #{?@agent,#{@agent},#{pane_current_command}} ";
+
 pub struct Tmux {
     socket: Option<String>,
     bin: String,
@@ -48,6 +50,70 @@ impl Tmux {
             .must(&["display-message", "-p", "-t", pane, "#{window_id}"])?
             .trim()
             .to_owned())
+    }
+    pub fn has_window(&self, session: &str, window: &str) -> bool {
+        let result = self.run(&[
+            "list-panes",
+            "-t",
+            &format!("={session}:={window}"),
+            "-F",
+            "#{window_id}",
+        ]);
+        result.ok && result.stdout.trim().starts_with('@')
+    }
+    pub fn spawn_in_window(
+        &self,
+        session: &str,
+        window: &str,
+        cwd: &Path,
+        command: &str,
+    ) -> anyhow::Result<String> {
+        let target = format!("={session}:={window}");
+        let id = if self.has_window(session, window) {
+            self.must(&[
+                "split-window",
+                "-d",
+                "-t",
+                &target,
+                "-c",
+                &cwd.to_string_lossy(),
+                "-P",
+                "-F",
+                "#{pane_id}",
+                command,
+            ])?
+        } else {
+            self.must(&[
+                "new-window",
+                "-d",
+                "-n",
+                window,
+                "-t",
+                &format!("={session}:"),
+                "-c",
+                &cwd.to_string_lossy(),
+                "-P",
+                "-F",
+                "#{pane_id}",
+                command,
+            ])?
+        };
+        self.must(&[
+            "set-window-option",
+            "-t",
+            &target,
+            "pane-border-status",
+            "top",
+        ])?;
+        self.must(&[
+            "set-window-option",
+            "-t",
+            &target,
+            "pane-border-format",
+            PANE_BORDER_FORMAT,
+        ])?;
+        self.must(&["select-layout", "-t", &target, "tiled"])?;
+        Ok(id.trim().to_owned())
     }
     pub fn split(&self, target: &str, cwd: &Path, command: &str) -> anyhow::Result<String> {
         let id = self
@@ -149,6 +215,66 @@ mod tests {
     use crate::infra::shell::shq;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn background_workers_create_then_split_an_exact_window_without_selecting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let state = dir.path().join("window-exists");
+        let bin = dir.path().join("fake-tmux");
+        fs::write(
+            &bin,
+            format!(
+                r##"#!/bin/sh
+{{ printf '<%s>' "$@"; printf '\n'; }} >> {log}
+case "$1" in
+  list-panes) [ "$3" = '=session:=workers' ] || exit 1; if [ -f {state} ]; then echo '@1'; else exit 1; fi ;;
+  new-window) touch {state}; echo '%2' ;;
+  split-window) echo '%3' ;;
+esac
+"##,
+                log = shq(&log.to_string_lossy()),
+                state = shq(&state.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let tmux = Tmux::new(None, bin.to_string_lossy().into_owned());
+        assert_eq!(
+            tmux.spawn_in_window("session", "workers", dir.path(), "echo worker")
+                .unwrap(),
+            "%2"
+        );
+        assert_eq!(
+            tmux.spawn_in_window("session", "workers", dir.path(), "echo worker")
+                .unwrap(),
+            "%3"
+        );
+        let calls = fs::read_to_string(log).unwrap();
+        assert_eq!(
+            calls
+                .matches("<new-window><-d><-n><workers><-t><=session:>")
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .matches("<split-window><-d><-t><=session:=workers>")
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .matches("<select-layout><-t><=session:=workers><tiled>")
+                .count(),
+            2
+        );
+        assert!(
+            calls.contains("<set-window-option><-t><=session:=workers><pane-border-status><top>")
+        );
+        assert!(calls.contains(&format!("<pane-border-format><{PANE_BORDER_FORMAT}>")));
+        assert!(!calls.contains("<select-window>"));
+    }
 
     #[test]
     fn pane_ownership_requires_matching_id_and_label() {

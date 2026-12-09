@@ -3,7 +3,7 @@ use crate::core::context::{paths, self_exe, Paths, BUS_DIR_NAME};
 use crate::core::db::{open_db, set_meta, DEFAULT_STARTUP_STALL_SEC};
 use crate::infra::git::{current_branch, exclude_locally, git_root, has_commits, uncommitted};
 use crate::infra::shell::{resolve_bin, shq, which};
-use crate::infra::tmux::Tmux;
+use crate::infra::tmux::{Tmux, PANE_BORDER_FORMAT};
 use crate::prompts::lead::{lead_prompt, LeadPromptOpts};
 use std::fs;
 use std::io::Write;
@@ -19,9 +19,13 @@ pub const BYPASS_CLAUDE_ARGS: &str = "--dangerously-skip-permissions";
 pub fn is_safe_mode(args: &[String]) -> bool {
     flag(args, "--safe") || std::env::var("AGENT_BUS_SAFE_MODE").as_deref() == Ok("1")
 }
-pub fn attach(tmux_bin: &str, session: &str) {
+pub fn attach(tmux_bin: &str, socket: Option<&str>, session: &str) {
     let inside = std::env::var_os("TMUX").is_some_and(|s| !s.is_empty());
-    let _ = Command::new(tmux_bin)
+    let mut command = Command::new(tmux_bin);
+    if let Some(socket) = socket {
+        command.args(["-S", socket]);
+    }
+    let _ = command
         .args([
             if inside {
                 "switch-client"
@@ -29,12 +33,52 @@ pub fn attach(tmux_bin: &str, session: &str) {
                 "attach-session"
             },
             "-t",
-            session,
+            &format!("={session}"),
         ])
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status();
+}
+
+fn layout(args: &[String], env: Option<&str>) -> anyhow::Result<String> {
+    let raw = if let Some(i) = args.iter().position(|arg| arg == "--layout") {
+        args.get(i + 1).map(String::as_str).unwrap_or("")
+    } else {
+        env.unwrap_or("background")
+    };
+    anyhow::ensure!(
+        matches!(raw, "background" | "split"),
+        "--layout / AGENT_BUS_LAYOUT must be background or split (got '{raw}')."
+    );
+    Ok(raw.to_owned())
+}
+
+fn bind_view_toggle(tmux: &Tmux, target: &str) -> anyhow::Result<bool> {
+    let marker = tmux.run(&["set-option", "-t", target, "@agent_bus", "1"]);
+    anyhow::ensure!(marker.ok, "{}", marker.stderr.trim());
+    let binding = tmux.run(&["list-keys", "-T", "root", "F2"]);
+    if binding.ok
+        && !binding.stdout.trim().is_empty()
+        && !(binding.stdout.contains("#{@agent_bus}")
+            && binding.stdout.contains("agent-bus: no workers yet"))
+    {
+        return Ok(false);
+    }
+    // Window targets are relative to the invoking client, with exact window names.
+    let toggle = r#"if-shell -F '#{==:#{window_name},workers}' 'select-window -t :=lead' { if-shell -F '#{W:#{?#{==:#{window_name},workers},1,}}' 'select-window -t :=workers' "display-message 'agent-bus: no workers yet'" }"#;
+    let result = tmux.run(&[
+        "bind-key",
+        "-n",
+        "F2",
+        "if-shell",
+        "-F",
+        "#{@agent_bus}",
+        toggle,
+        "send-keys F2",
+    ]);
+    anyhow::ensure!(result.ok, "{}", result.stderr.trim());
+    Ok(true)
 }
 
 fn check_timeout(raw: Option<&str>) -> anyhow::Result<u64> {
@@ -160,6 +204,7 @@ exec "${{SHELL:-bash}}"
 }
 
 pub fn up(args: &[String]) -> anyhow::Result<()> {
+    let layout = layout(args, std::env::var("AGENT_BUS_LAYOUT").ok().as_deref())?;
     for bin in ["tmux", "git"] {
         if !which(bin) {
             anyhow::bail!(
@@ -217,7 +262,7 @@ pub fn up(args: &[String]) -> anyhow::Result<()> {
     if tmux.has_session(&session) {
         println!("Session '{session}' is already running; attaching.");
         if !flag(args, "--no-attach") {
-            attach(&tmux_bin, &session);
+            attach(&tmux_bin, None, &session);
         }
         return Ok(());
     }
@@ -263,6 +308,7 @@ pub fn up(args: &[String]) -> anyhow::Result<()> {
         ),
         ("path_env", std::env::var("PATH").unwrap_or_default()),
         ("session", session.clone()),
+        ("layout", layout.clone()),
         (
             "permission_mode",
             if safe { "safe" } else { "bypass" }.into(),
@@ -312,6 +358,8 @@ pub fn up(args: &[String]) -> anyhow::Result<()> {
         "-d",
         "-s",
         &session,
+        "-n",
+        "lead",
         "-x",
         "240",
         "-y",
@@ -331,13 +379,28 @@ pub fn up(args: &[String]) -> anyhow::Result<()> {
         .trim()
         .to_owned();
     set_meta(&db, "tmux_socket", &socket)?;
-    let t = Tmux::new(Some(socket), tmux_bin.clone());
-    t.run(&["set-option", "-t", &session, "mouse", "on"]);
+    let t = Tmux::new(Some(socket.clone()), tmux_bin.clone());
+    let target = format!("={session}:");
+    t.run(&["set-option", "-t", &target, "mouse", "on"]);
+    let status_command = format!(
+        "#(AGENT_BUS_DIR={} {} status --line 2>/dev/null)",
+        shq(&dir_text),
+        shq(&cli)
+    );
+    let status_setup = [
+        ("status-right-length", "120"),
+        ("status-interval", "2"),
+        ("status-right", status_command.as_str()),
+    ]
+    .map(|(option, value)| t.run(&["set-option", "-t", &target, option, value]));
+    if let Some(result) = status_setup.iter().find(|result| !result.ok) {
+        eprintln!("  Could not set up the tmux status line (tmux compatibility?): {}; agent-bus view still works.", result.stderr.trim());
+    }
     t.run(&[
         "set-option",
         "-w",
         "-t",
-        &session,
+        &target,
         "pane-border-status",
         "top",
     ]);
@@ -345,20 +408,45 @@ pub fn up(args: &[String]) -> anyhow::Result<()> {
         "set-option",
         "-w",
         "-t",
-        &session,
+        &target,
         "pane-border-format",
-        " #{?@agent,#{@agent},#{pane_current_command}} ",
+        PANE_BORDER_FORMAT,
     ]);
-    println!("✔ Opened tmux session '{session}'. The left pane is the Claude lead: type your request there.");
+    let f2_available = match bind_view_toggle(&t, &target) {
+        Ok(true) => true,
+        Ok(false) => {
+            println!(
+                "  F2 was left alone because it is already bound; `agent-bus view` still works."
+            );
+            false
+        }
+        Err(error) => {
+            eprintln!("  Could not set up the tmux F2 toggle (tmux compatibility?): {error}; agent-bus view still works.");
+            false
+        }
+    };
+    println!(
+        "✔ Opened tmux session '{session}'. Type your request in the Claude lead's `lead` window."
+    );
     if !safe {
         println!("⚠ Agents run without permission prompts or sandbox ({BYPASS_CLAUDE_ARGS}, {BYPASS_CODEX_ARGS}).");
         println!(
             "  Use `agent-bus up --safe` to keep Codex sandboxed and Claude asking for permission."
         );
     }
-    println!("  Codex workers appear on the right when the lead delegates work. Quit with: agent-bus down");
+    if layout == "background" {
+        println!("  Codex workers appear in the background `workers` window when the lead delegates work.");
+        if f2_available {
+            println!("  Use F2 to toggle lead/workers, or `agent-bus view [lead|workers]`. Quit with: agent-bus down");
+        } else {
+            println!("  Use `agent-bus view [lead|workers]` to select a window. Quit with: agent-bus down");
+        }
+    } else {
+        println!("  Codex workers appear on the right of the lead (--layout split).");
+        println!("  Quit with: agent-bus down");
+    }
     if !flag(args, "--no-attach") {
-        attach(&tmux_bin, &session);
+        attach(&tmux_bin, Some(&socket), &session);
     }
     Ok(())
 }
@@ -367,6 +455,26 @@ pub fn up(args: &[String]) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::infra::shell::{run, RunOptions};
+
+    #[test]
+    fn layouts_validate_cli_env_and_default() {
+        assert_eq!(layout(&[], None).unwrap(), "background");
+        assert_eq!(layout(&[], Some("split")).unwrap(), "split");
+        assert_eq!(
+            layout(&["--layout".into(), "background".into()], Some("split")).unwrap(),
+            "background"
+        );
+        for raw in ["", "other", "Background", " split "] {
+            assert!(layout(&[], Some(raw)).is_err());
+            assert_eq!(
+                layout(&["--layout".into(), raw.into()], None)
+                    .unwrap_err()
+                    .to_string(),
+                format!("--layout / AGENT_BUS_LAYOUT must be background or split (got '{raw}').")
+            );
+        }
+        assert!(layout(&["--layout".into()], None).is_err());
+    }
 
     #[test]
     fn startup_stall_timeouts_allow_zero_and_match_number_rules() {

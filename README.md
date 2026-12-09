@@ -76,7 +76,7 @@ Start from a git repository with at least one commit and a branch checked out:
 cd your-project && agent-bus up
 ```
 
-The Claude lead opens on the left. Type a request into that pane:
+The Claude lead opens full width in the `lead` window. Workers start in a background `workers` window, tiled together, so delegation keeps your view on the lead. Press F2 to toggle between the windows, or run `agent-bus view` from another terminal. Type a request into the lead pane:
 
 > Add CRUD API routes for the orders table (Next.js route handlers + Prisma), with validation and tests. Split it between 2 workers.
 
@@ -104,6 +104,8 @@ Run these from your project's git repository:
 |---|---|
 | `agent-bus up` | Open the tmux session, or reattach to an existing one |
 | `agent-bus status` | Show agents and tasks; use from another terminal |
+| `agent-bus status --line` | Print compact worker states and task numbers for the tmux status bar |
+| `agent-bus view [lead\|workers]` | Select and attach to a window; defaults to `workers` |
 | `agent-bus down` | Close the tmux session and keep worktrees |
 | `agent-bus down --remove-worktrees` | Close the session and remove worker worktrees and merged branches |
 | `agent-bus --version` | Print the version |
@@ -116,6 +118,7 @@ Run these from your project's git repository:
 | `--max-rounds N` | `3` | Maximum review rounds for requested changes |
 | `--session NAME` | `agents-<repo>` | tmux session name; characters outside letters, digits, `_` and `-` in the repo name become `_` |
 | `--no-attach` | Off | Start the session without attaching to it |
+| `--layout background\|split` | `AGENT_BUS_LAYOUT`, or `background` | Keep workers in a background window, or put their panes on the right of the lead |
 | `--safe` | Off, unless `AGENT_BUS_SAFE_MODE=1` | Keep Claude's permission prompts and the Codex sandbox; see [Permissions](#permissions) |
 | `--check CMD` | `AGENT_BUS_CHECK_CMD`, or none | Shell command that must pass before a task is merged |
 
@@ -161,7 +164,7 @@ The lead sees the addition within about two minutes, when its current `wait_for_
 ```
 
 1. **Request.** You type into the lead pane. Claude reads the code, splits the work into independent tasks and calls `delegate_task`.
-2. **Delegate.** When no worker is free, agent-bus opens a new pane running `codex` in `.agent-bus/worktrees/codex-N`, on branch `agent/codex-N`.
+2. **Delegate.** When no worker is free, agent-bus opens a new pane in the background `workers` window, running `codex` in `.agent-bus/worktrees/codex-N`, on branch `agent/codex-N`. The lead keeps its full-width window. Use `up --layout split` for worker panes on the right of the lead instead.
 3. **Work.** Codex calls `get_task`, does the work and calls `report_done`, or `report_blocked` to ask the lead a question. `amend_task` updates are typed into a busy worker's pane at once and taken into its running turn; the worker cannot report done before reading them.
 4. **Review.** The bus notifies Claude. Claude calls `get_task_diff`, reads files and runs tests in the worktree. It either calls `request_changes` (feedback is typed into the worker's pane, with 3 rounds max by default) or `approve_task`.
 5. **Check and merge.** `get_task_diff` checks whether the changes still merge cleanly after other tasks have merged. If they conflict, Claude calls `request_changes` with `update_base: true`: the bus moves the worker's changes onto the latest branch, and the worker resolves conflict markers before anything is committed. On approval, the project check runs if configured with `--check`; then the changes are committed on the worker branch and merged with `git merge --no-ff` into the branch you started on.
@@ -212,6 +215,7 @@ Environment variables read by `agent-bus up`:
 | Variable | Default | Notes |
 |---|---|---|
 | `AGENT_BUS_SAFE_MODE` | `0` | `1` is the same as `up --safe` (see [Permissions](#permissions)) |
+| `AGENT_BUS_LAYOUT` | `background` | Same as `up --layout background\|split`; sessions created by older versions keep `split` |
 | `AGENT_BUS_CODEX_ARGS` | `--dangerously-bypass-approvals-and-sandbox` (`-s workspace-write -a never` with `--safe`) | Replaces the default Codex flags. Never combine the bypass flag with `-a`: Codex exits with an error. Add e.g. `-m <model>` |
 | `AGENT_BUS_CLAUDE_ARGS` | (empty) | Extra Claude flags, e.g. `--model opus`. `--dangerously-skip-permissions` is added unless `--safe` |
 | `AGENT_BUS_CODEX_BIN` / `AGENT_BUS_CLAUDE_BIN` | `codex` / `claude` | |
@@ -254,7 +258,8 @@ The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in
 - Type requests and follow-ups into the lead pane. Bus notices can arrive in worker panes at any time and mix with text you type there.
 - Use `--check` to require your project's checks before a merge. Include dependency installation in the command when needed.
 - Commit or stash local edits before starting: workers begin from the last commit and do not see uncommitted changes.
-- Click to switch panes; the tmux mouse is enabled. Use `Ctrl-b z` to zoom a pane in or out.
+- Press F2 to toggle `lead` / `workers`, or use `agent-bus view lead` / `agent-bus view workers`. If F2 already has your own binding, agent-bus leaves it alone. The status bar shows each worker's state and task number.
+- In `workers`, click a pane to focus it; the tmux mouse is enabled. Use `Ctrl-b z` to zoom that worker in or out. With `--layout split`, click and zoom worker panes beside the lead.
 - Use `Ctrl-b d` to detach while agents keep running. Run `agent-bus up` again to reattach.
 - Raise `AGENT_BUS_ENTER_DELAY_MS` if a TUI swallows the Enter after a bus notice.
 - Review the merged changes on your local branch before pushing.
