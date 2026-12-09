@@ -1,11 +1,53 @@
-#![allow(dead_code, unused_variables)]
+use crate::commands::args::opt;
+use crate::core::{
+    context::ctx,
+    db::{set_agent_status, set_meta, AgentStatus},
+    delivery::{deliver, LEAD},
+    workers::report_worker_stopped,
+};
+use crate::hooks::{
+    claude::{claude_busy, claude_stop},
+    codex::codex_notify,
+};
+use rusqlite::params;
 
 pub async fn hook(args: &[String]) -> anyhow::Result<()> {
-    todo!("Task 3")
+    match args.first().map(String::as_str) {
+        Some("codex-notify") => {
+            codex_notify(
+                &opt(args, "--agent", None).unwrap_or_default(),
+                args.last().map(String::as_str).unwrap_or_default(),
+            )
+            .await
+        }
+        Some("claude-stop") => claude_stop(),
+        Some("claude-busy") => claude_busy(),
+        kind => anyhow::bail!("Unknown hook: {}", kind.unwrap_or("undefined")),
+    }
 }
+
 pub fn register_lead(args: &[String]) -> anyhow::Result<()> {
-    todo!("Task 3")
+    let pane = opt(args, "--pane", None);
+    let c = ctx()?;
+    {
+        let db = c.db();
+        db.execute("INSERT INTO agents(name, role, pane_id, status) VALUES(?, 'lead', ?, 'idle')
+       ON CONFLICT(name) DO UPDATE SET pane_id = excluded.pane_id, status = 'idle', updated_at = datetime('now')", params![LEAD, pane])?;
+        if let Some(pane) = pane.as_deref().filter(|s| !s.is_empty()) {
+            set_meta(&db, "lead_pane", pane)?;
+        }
+    }
+    if let Some(pane) = pane.as_deref().filter(|s| !s.is_empty()) {
+        c.tmux.label(pane, "lead (claude)");
+    }
+    Ok(())
 }
+
 pub async fn mark_stopped(args: &[String]) -> anyhow::Result<()> {
-    todo!("Task 3")
+    let name = args.first().map(String::as_str).unwrap_or_default();
+    set_agent_status(&ctx()?.db(), name, AgentStatus::Stopped)?;
+    if name != LEAD && report_worker_stopped(name)? {
+        deliver(LEAD).await?;
+    }
+    Ok(())
 }
