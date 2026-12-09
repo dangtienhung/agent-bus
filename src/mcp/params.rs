@@ -182,11 +182,14 @@ pub struct ReportDone {
     pub task_id: i64,
     #[schemars(length(min = 10))]
     pub summary: String,
+    #[schemars(length(min = 1))]
+    pub verification: String,
 }
 
 pub const REPORT_DONE_DESCRIPTION: &str =
     "Tell the lead you finished the task. Include files changed, key decisions, \
-    how you tested, open issues.";
+    open issues, and verification with the exact commands run and their last output lines. \
+    Runs the project check before reporting; fix failures and call report_done again.";
 
 #[derive(Deserialize, JsonSchema)]
 pub struct RequestChanges {

@@ -491,6 +491,27 @@ async fn scenario(h: &Harness) {
         "export const sub = (a, b) => a + b; // deliberate bug\n",
     );
     fs::write(wt.join("app.test.js"), "// test\n").unwrap();
+    step("report_done requires evidence and refuses a failed check without notifying the lead");
+    call_err!(worker, "report_done", {"task_id": 1, "summary": "Added sub to app.js, added app.test.js"});
+    call_err!(worker, "report_done", {"task_id": 1, "summary": "Added sub to app.js, added app.test.js", "verification": ""});
+    fs::write(wt.join("CHECK_FAIL"), "fail\n").unwrap();
+    out = call_err!(worker, "report_done", {"task_id": 1, "summary": "Added sub to app.js, added app.test.js", "verification": "test ! -e CHECK_FAIL\nexit 1"});
+    has!(out, CHECK);
+    has!(out, "exit code 1");
+    has!(out, "lint: CHECK_FAIL must not exist");
+    has!(out, "Fix it and call report_done again");
+    assert_eq!(h.task_status(1), "in_progress");
+    assert_eq!(
+        h.db()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE kind = 'task_done'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    fs::remove_file(wt.join("CHECK_FAIL")).unwrap();
     // rmcp sends notifications/cancelled when this timed-out request future is dropped.
     let cancelled_wait = timeout(
         Duration::from_millis(300),
@@ -501,7 +522,26 @@ async fn scenario(h: &Harness) {
         cancelled_wait.is_err(),
         "wait must be aborted rather than complete"
     );
-    call!(worker, "report_done", {"task_id": 1, "summary": "Added sub to app.js, added app.test.js"});
+    out = call!(worker, "report_done", {"task_id": 1, "summary": "Added sub to app.js, added app.test.js", "verification": "test ! -e CHECK_FAIL\nexit 0 (no output)"});
+    has!(out, &format!("Bus check `{CHECK}` passed in "));
+    let summary: String = h
+        .db()
+        .query_row("SELECT summary FROM tasks WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    has!(
+        summary,
+        "## Verification\ntest ! -e CHECK_FAIL\nexit 0 (no output)"
+    );
+    has!(summary, &format!("Bus check `{CHECK}` passed in "));
+    let message: String = h
+        .db()
+        .query_row(
+            "SELECT body FROM messages WHERE kind = 'task_done' AND task_id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(summary, message);
     h.pane_has(
         &lead_pane,
         "LEAD GOT: [agent-bus] codex-1 finished task #1",
@@ -560,7 +600,59 @@ async fn scenario(h: &Harness) {
         "export const add = (a, b) => a + b;\nexport const sub = (a, b) => a - b;\n",
     )
     .unwrap();
-    call!(worker, "report_done", {"task_id": 1, "summary": "Fixed sub to a - b"});
+    step("report_done times out promptly but forwards completion and the timeout note");
+    let report_state = Connection::open(h.repo.join(".agent-bus/bus.db")).unwrap();
+    report_state
+        .execute(
+            "UPDATE meta SET value = 'sleep 30' WHERE key = 'check_cmd'",
+            [],
+        )
+        .unwrap();
+    report_state
+        .execute(
+            "UPDATE meta SET value = '1' WHERE key = 'check_timeout_sec'",
+            [],
+        )
+        .unwrap();
+    let slow_worker = h.client("codex-1").await;
+    let cancelled_report = timeout(
+        Duration::from_millis(300),
+        slow_worker.call_tool(params("report_done", json!({"task_id": 1, "summary": "Fixed sub to a - b", "verification": "test ! -e CHECK_FAIL\nexit 0 (no output)"}))),
+    ).await;
+    assert!(cancelled_report.is_err());
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.task_status(1), "in_progress");
+    assert_eq!(
+        h.db()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE kind = 'task_done'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+    let start = Instant::now();
+    out = call!(slow_worker, "report_done", {"task_id": 1, "summary": "Fixed sub to a - b", "verification": "test ! -e CHECK_FAIL\nexit 0 (no output)"});
+    let timeout_note = "Bus check `sleep 30` did not finish within 1 s at report_done; it runs again at approve_task.";
+    has!(out, timeout_note);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(h.task_status(1), "done");
+    let message: String = h.db().query_row("SELECT body FROM messages WHERE kind = 'task_done' AND task_id = 1 ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    has!(message, timeout_note);
+    slow_worker.cancel().await.unwrap();
+    report_state
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'check_cmd'",
+            [CHECK],
+        )
+        .unwrap();
+    report_state
+        .execute(
+            "UPDATE meta SET value = '600' WHERE key = 'check_timeout_sec'",
+            [],
+        )
+        .unwrap();
 
     step("Lead approve_task → commit + merge into main");
     out = call!(lead, "wait_for_tasks", {"timeout_sec": 5});
@@ -673,8 +765,26 @@ async fn scenario(h: &Harness) {
     )
     .await;
     assert_eq!(h.agent("codex-1", "status").as_deref(), Some("busy"));
-    out = call_err!(worker, "report_done", {"task_id": 2, "summary": "Added mul to app.js"});
+    report_state
+        .execute(
+            "UPDATE meta SET value = 'touch REPORT_CHECK_RAN; exit 3' WHERE key = 'check_cmd'",
+            [],
+        )
+        .unwrap();
+    let amended_worker = h.client("codex-1").await;
+    out = call_err!(amended_worker, "report_done", {"task_id": 2, "summary": "Added mul to app.js", "verification": "test ! -e CHECK_FAIL\nexit 0 (no output)"});
     has!(out, "added 1 update(s) to task #2");
+    assert!(
+        !wt.join("REPORT_CHECK_RAN").exists(),
+        "unread amendments must prevent running the check"
+    );
+    amended_worker.cancel().await.unwrap();
+    report_state
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'check_cmd'",
+            [CHECK],
+        )
+        .unwrap();
     out = call!(worker, "get_task");
     let updates = out
         .split_once("## Updates from the lead")
@@ -688,7 +798,7 @@ async fn scenario(h: &Harness) {
             .starts_with("1. Also export a default object"),
         "{out}"
     );
-    call!(worker, "report_done", {"task_id": 2, "summary": "Added mul and a default export"});
+    call!(worker, "report_done", {"task_id": 2, "summary": "Added mul and a default export", "verification": "test ! -e CHECK_FAIL\nexit 0 (no output)"});
     out = call_err!(lead, "amend_task", {"task_id": 2, "note": "One more thing."});
     has!(out, "already done: put the change in request_changes");
     println!("  update kept with the task, worker could not report before reading it ✓");
@@ -739,7 +849,7 @@ async fn scenario(h: &Harness) {
         "Resolve the conflict markers (<<<<<<< ======= >>>>>>>) in: app.js"
     );
     fs::write(wt.join("app.js"), "export const add = (a, b) => a + b;\nexport const sub = (a, b) => a - b;\nexport const mod = (a, b) => a % b;\nexport const mul = (a, b) => a * b;\n").unwrap();
-    call!(worker, "report_done", {"task_id": 2, "summary": "Kept mod and mul"});
+    call!(worker, "report_done", {"task_id": 2, "summary": "Kept mod and mul", "verification": "test ! -e CHECK_FAIL\nexit 0 (no output)"});
     out = call!(lead, "get_task_diff", {"task_id": 2});
     for needle in [
         "Comparing: task base",
@@ -933,8 +1043,29 @@ async fn scenario(h: &Harness) {
     assert_eq!(h.task_status(3), "in_progress");
     h.pane_has(&worker_pane, "CODEX started", "second restart starts")
         .await;
-    out = call!(worker, "report_done", {"task_id": 3, "summary": "Preserved the existing staged and unstaged changes."});
+    report_state
+        .execute("UPDATE meta SET value = '' WHERE key = 'check_cmd'", [])
+        .unwrap();
+    let unchecked_worker = h.client("codex-1").await;
+    out = call!(unchecked_worker, "report_done", {"task_id": 3, "summary": "Preserved the existing staged and unstaged changes.", "verification": "test ! -e CHECK_FAIL\nexit 0 (no output)"});
     has!(out, "The lead has been told");
+    lacks!(out, "Bus check");
+    let summary: String = h
+        .db()
+        .query_row("SELECT summary FROM tasks WHERE id = 3", [], |r| r.get(0))
+        .unwrap();
+    has!(
+        summary,
+        "## Verification\ntest ! -e CHECK_FAIL\nexit 0 (no output)"
+    );
+    lacks!(summary, "Bus check");
+    unchecked_worker.cancel().await.unwrap();
+    report_state
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'check_cmd'",
+            [CHECK],
+        )
+        .unwrap();
     out = call!(lead, "request_changes", {"task_id": 3, "feedback": "Please preserve the existing staged changes."});
     has!(out, "Sent round 1 feedback to codex-1");
     out = call!(lead, "restart_worker", {"worker": "codex-1"});

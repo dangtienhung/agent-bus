@@ -165,7 +165,7 @@ fn validate_input(schema: &Value, value: &Value, tool: &str) -> anyhow::Result<(
         "peek_worker" => &["worker", "lines"],
         "restart_worker" => &["worker", "codex_args"],
         "stop_worker" => &["worker", "remove_worktree"],
-        "report_done" => &["task_id", "summary"],
+        "report_done" => &["task_id", "summary", "verification"],
         "report_blocked" => &["task_id", "question"],
         "send_message" => &["to", "text", "task_id"],
         _ => &[],
@@ -564,7 +564,7 @@ mod tests {
             .call_tool(
                 request(
                     "report_done",
-                    json!({"task_id":id,"summary":"Changed the implementation"}),
+                    json!({"task_id":id,"summary":"Changed the implementation","verification":"cargo test: passed"}),
                 ),
                 context(CancellationToken::new()),
             )

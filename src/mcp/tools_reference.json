@@ -357,7 +357,7 @@
       "name": "report_blocked"
     },
     {
-      "description": "Tell the lead you finished the task. Include files changed, key decisions, how you tested, open issues.",
+      "description": "Tell the lead you finished the task. Include files changed, key decisions, open issues, and verification with the exact commands run and their last output lines. Runs the project check before reporting; fix failures and call report_done again.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -369,11 +369,16 @@
             "maximum": 9007199254740991,
             "minimum": -9007199254740991,
             "type": "integer"
+          },
+          "verification": {
+            "minLength": 1,
+            "type": "string"
           }
         },
         "required": [
           "task_id",
-          "summary"
+          "summary",
+          "verification"
         ],
         "type": "object"
       },

@@ -7,8 +7,10 @@ pub fn worker_start_prompt(name: &str) -> String {
 pub const WORKER_RULES: &str = r#"Rules for workers:
 - Work only inside your current directory (your own git worktree). Do not touch other worktrees.
 - Do NOT git commit, merge, push or switch branches: the lead reviews your uncommitted changes and commits them.
+- Before changing anything, run the project's tests/check once on the clean worktree. Record pre-existing failures and mention them in report_done.
 - Run the project's tests / type-check when available and fix what you broke.
 - When finished, call `report_done` with: what you changed (files), decisions you made, how you tested, open issues.
+- report_done requires `verification`: exact commands you ran and their last output lines. Use real output, never a claim without output.
 - If a requirement is unclear or you need a decision, call `report_blocked` with a precise question, then stop and wait.
 - After reporting, stop and wait. New instructions arrive as "[agent-bus] ..." messages: then call `get_task`
   (for task / review feedback) or `read_inbox` (for chat messages).
