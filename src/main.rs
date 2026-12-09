@@ -25,7 +25,7 @@ Usage (run inside your project's git repository):
         Agents run without permission prompts or sandbox unless --safe is given.
         --check CMD: shell command run in the worker's worktree before a task is merged (e.g. "npm test");
         the merge is refused when it fails.
-  agent-bus status [--line | --reviews [N]]
+  agent-bus status [--line | --reviews [N] | --progress]
         Show agents and tasks, a compact worker status line, or the last N review decisions (default 10).
   agent-bus view [lead|workers]
         Select and attach to a window (default: workers).
@@ -173,6 +173,7 @@ mod tests {
             "up",
             "status",
             "--reviews",
+            "--progress",
             "view",
             "down",
             "install-skill",

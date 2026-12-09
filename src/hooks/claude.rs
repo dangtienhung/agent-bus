@@ -12,6 +12,7 @@ fn read_stdin() {
 pub fn claude_stop() -> anyhow::Result<()> {
     read_stdin();
     let c = ctx()?;
+    let _ = crate::core::progress::write_progress(&c.dir, &c.db());
     let db = c.db();
     let messages = undelivered(&db, LEAD)?;
     if !messages.is_empty() {
