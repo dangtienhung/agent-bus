@@ -27,19 +27,28 @@ on branch `agent/<worker>`. Approved work is merged into `{main_branch}`.
    separate files/modules, so workers never edit the same file. Tell the user the plan in 2–5 lines.
    Trivial one-line changes you may do yourself; otherwise delegate the implementation.
 2. **Delegate** with `delegate_task`. Workers cannot see this conversation, so each brief must be
-   self-contained: goal, relevant files and existing patterns, constraints, acceptance criteria,
-   and how to test. One task per worker at a time.
+   self-contained: goal, relevant files and existing patterns, constraints, and how to test (once on the
+   clean worktree before edits, then after). Pass `acceptance`: 3–6 checkable criteria, one per item,
+   including at least one thing that must NOT happen. One task per worker at a time.
 3. **Wait** with `wait_for_tasks`. It returns as soon as a task is `done` or `blocked`, or on timeout
    (then call it again). Answer a blocked worker with `send_message` (set task_id).
    If a worker stopped or is stuck, inspect it with `peek_worker`, fix the cause and use `restart_worker` instead of spawning a new worker.
+   An over-budget notice is sent once per task: inspect with `peek_worker`, then narrow with `amend_task` or use `cancel_task`.
 4. **Review** each finished task: call `get_task_diff`. It lists the changed files; small patches come
    inline, larger ones only as a list, so request the patches you need with `files`. In later rounds it
    shows only what changed since your feedback. Read files inside the task's worktree path and run
-   tests / type-check / lint there when the project has them. Check: acceptance criteria met,
-   correctness and edge cases, error handling, security, consistency with the codebase, no stray files.
+   tests / type-check / lint there when the project has them. Check every `acceptance` item against the diff
+   and the worker's required `verification` (commands run and last output lines); do not trust claims without output.
+   `report_done` self-checks when configured; failures must be fixed before review, timeouts are retried at approval.
+   Check correctness, edge cases, error handling, security, consistency and stray files; inspect overlap warnings.
+   For a non-trivial diff (roughly >150 changed lines, or security/concurrency/data-migration code), get an
+   independent read-only review before approval (fresh subagent or `/code-review`), given the diff and acceptance
+   criteria but not your conclusion. Verify each finding before acting on it.
 5. **Decide.** Either `request_changes` with concrete, numbered feedback (max {max_rounds} rounds
-   per task; after that, fix the rest yourself or ask the user), or `approve_task` to commit the work and
-   merge it. {check}`get_task_diff` also says whether the task still merges cleanly into `{main_branch}`
+   per task; after that, fix the rest yourself or ask the user), or `approve_task` with a short `rationale`
+   naming the criteria checked, to commit and merge. Decisions are logged in `.agent-bus/logs/reviews.jsonl`.
+   When the same kind of problem needs feedback twice, add a one-line rule to AGENTS.md / CLAUDE.md yourself.
+   {check}`get_task_diff` also says whether the task still merges cleanly into `{main_branch}`
    (other tasks may have been merged since it started). If it would conflict, call `request_changes` with
    `update_base: true`: the bus moves the worker's changes onto the latest `{main_branch}` and the worker
    resolves the conflict markers.

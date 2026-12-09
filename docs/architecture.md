@@ -45,6 +45,7 @@ Dependencies point one way: `commands`, `mcp`, `hooks` → `core` → `infra`; `
 | `run/lead.sh`, `run/codex-N.sh` | generated launch scripts |
 | `lead-prompt.md`, `claude-mcp.json`, `claude-settings.json` | generated Claude flags |
 | `logs/hooks.log` | errors raised inside hooks |
+| `logs/reviews.jsonl` | append-only approve / request_changes decisions |
 
 The `meta` table holds the session configuration written once by `up`: repo root, main branch, worker and review limits, the absolute path of the running binary (`context::self_exe()`, stored as `meta.cli`), Codex arguments, `PATH`, the project check command, and the tmux socket. Processes started by Codex run with a filtered environment and without `$TMUX`, so they read everything from `meta` and talk to tmux through the saved socket. Generated scripts, hook commands and MCP clients invoke the binary directly.
 
@@ -81,6 +82,16 @@ any open status ──cancel_task / stop_worker──► cancelled
 - `request_changes` is limited by `--max-rounds` (3 by default).
 - The lead answering a blocked task with `send_message` (with `task_id`) moves it back to `in_progress`.
 - `cancel_task` frees the worker, discards its uncommitted changes (`git reset --hard <base> && git clean -fd`) so it can be reused, and tells it to stop. `stop_worker` cancels the worker's open task but keeps its changes.
+
+### Verification and review loop
+
+Workers run tests once on the clean worktree before edits. `report_done` requires `verification`: commands run and their last output lines, so workers prove their work before review. When `meta.check_cmd` is set by `agent-bus up --check "<cmd>"`, reporting first runs it in the worker's worktree with a timeout of min(check timeout, 270 s). A failure refuses `report_done` for the worker to fix; a timeout allows reporting. `approve_task` runs the check again.
+
+`delegate_task` accepts an optional `acceptance` list of checkable criteria, one criterion per item, including at least one thing that must NOT happen. `get_task` numbers them after the brief, and `get_task_diff` repeats them so the lead checks the diff and evidence against stated criteria. When two open tasks change the same file, the diff includes `Overlap: <path> is also changed by task #N`. The lead prompt and skill call for an independent read-only review of non-trivial diffs, with findings verified before use.
+
+`approve_task` accepts an optional `rationale`. Every approve / `request_changes` decision is appended to `.agent-bus/logs/reviews.jsonl`; `agent-bus status --reviews [N]` shows the last N. From review round 2, `request_changes` reminds the lead to add a one-line rule to AGENTS.md / CLAUDE.md when the problem is a pattern, so repeated feedback becomes a shared lesson.
+
+`agent-bus up --task-budget-min N` / `AGENT_BUS_TASK_BUDGET_MIN` defaults to 60 minutes; `0` disables it. `wait_for_tasks` tells the lead once when a task has been open longer than the budget, catching runaway work. The lead inspects it with `peek_worker`, then narrows it with `amend_task` or uses `cancel_task`.
 
 ## Updating a running task
 
