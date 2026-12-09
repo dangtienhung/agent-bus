@@ -4,8 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-09
+
+First release.
+
 ### Added
 
+- Claude Code lead, Codex CLI workers in tmux panes and git worktrees, SQLite-backed MCP bus, review rounds, merge on approval.
 - `agent-bus install-skill` installs the bundled `/worker-codex` skill; `--force` updates it or replaces an old symlink install.
 - Prebuilt binaries via the shell installer, Homebrew and npm, built by dist on tagged releases.
 - `worker-codex` Claude Code skill (`skills/worker-codex`): the full delegate-review-merge workflow, so the lead hands code changes to Codex instead of writing them. The lead prompt now says code changes go to workers and asks the lead to say why when it does a request itself.
@@ -40,8 +45,5 @@ All notable changes to this project are documented here. The format follows [Kee
 - `approve_task` refuses to merge when the main repo is no longer on the branch `agent-bus up` started on.
 - `delegate_task` cleans up the new worktree, branch and task when the worker's pane cannot be opened.
 
-## [0.1.0]
-
-### Added
-
-- First MVP: Claude Code lead, Codex CLI workers in tmux panes and git worktrees, SQLite-backed MCP bus, review rounds, merge on approval.
+[Unreleased]: https://github.com/dangtienhung/agent-bus/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/dangtienhung/agent-bus/releases/tag/v0.1.0
