@@ -81,7 +81,7 @@ impl BusServer {
     async fn delegate_task(&self, Parameters(a): Parameters<DelegateTask>) -> CallToolResult {
         safe(async {
             let c = ctx()?;
-            let (agent_name, base, fresh) =
+            let (agent_name, base, launch) =
                 if let Some(worker) = a.worker.as_ref().filter(|s| !s.is_empty()) {
                     let agent = get_agent(&c.db(), worker)?
                         .ok_or_else(|| anyhow::anyhow!("No worker named '{worker}'."))?;
@@ -93,10 +93,10 @@ impl BusServer {
                         )));
                     }
                     let base = refresh_worktree(&agent)?;
-                    (agent.name, base, false)
+                    (agent.name, base, "")
                 } else if let Some(idle) = active_workers()?.into_iter().find(|a| reusable(a).ok) {
                     let base = refresh_worktree(&idle)?;
-                    (idle.name, base, false)
+                    (idle.name, base, "")
                 } else {
                     if active_workers()?.len() >= c.max_workers as usize {
                         return Ok(fail(format!(
@@ -104,8 +104,20 @@ impl BusServer {
                             c.max_workers
                         )));
                     }
-                    let (agent, base) = prepare_worker()?;
-                    (agent.name, base, true)
+                    let mut stopped = list_agents(&c.db())?;
+                    stopped.sort_by_key(|a| {
+                        a.name
+                            .strip_prefix(WORKER_PREFIX)
+                            .and_then(|n| n.parse::<u64>().ok())
+                            .unwrap_or(u64::MAX)
+                    });
+                    if let Some(agent) = stopped.into_iter().find(revivable) {
+                        let base = refresh_worktree(&agent)?;
+                        (agent.name, base, " (restarted worker)")
+                    } else {
+                        let (agent, base) = prepare_worker()?;
+                        (agent.name, base, " (new worker)")
+                    }
                 };
             let id = {
                 let db = c.db();
@@ -121,11 +133,11 @@ impl BusServer {
                 set_current_task(&db, &agent_name, Some(id))?;
                 id
             };
-            if fresh {
+            if !launch.is_empty() {
                 let agent = get_agent(&c.db(), &agent_name)?
                     .ok_or_else(|| anyhow::anyhow!("No worker named '{agent_name}'."))?;
                 if let Err(error) = launch_worker(&agent) {
-                    stop_worker(&agent_name, true)?;
+                    stop_worker(&agent_name, launch == " (new worker)")?;
                     return Err(error);
                 }
             } else {
@@ -146,7 +158,7 @@ impl BusServer {
             Ok(text(format!(
                 "Task #{id} assigned to {agent_name}{}. Pane {}, worktree {}, branch {}, \
                 base {}. Use wait_for_tasks to wait for the result.",
-                if fresh { " (new worker)" } else { "" },
+                launch,
                 nullable(agent.pane_id.as_deref()),
                 nullable(agent.worktree.as_deref()),
                 nullable(agent.branch.as_deref()),
@@ -205,6 +217,7 @@ impl BusServer {
                         }
                     } else {
                         in_flight += 1;
+                        report_worker_not_started(t)?;
                     }
                 }
                 let unread = count_unread(&c.db(), LEAD, &UnreadFilter::default())?;
@@ -657,6 +670,11 @@ impl BusServer {
             Ok(text(captured))
         })
         .await
+    }
+
+    #[tool(description = RESTART_WORKER_DESCRIPTION)]
+    async fn restart_worker(&self, Parameters(a): Parameters<RestartWorker>) -> CallToolResult {
+        safe(async { Ok(text(restart_worker(&a.worker, a.codex_args.as_deref())?)) }).await
     }
 
     #[tool(description = STOP_WORKER_DESCRIPTION)]

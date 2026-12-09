@@ -59,6 +59,7 @@ impl Harness {
                 bin.join("fake-codex").into_os_string(),
             ),
             ("AGENT_BUS_ENTER_DELAY_MS".into(), "100".into()),
+            ("AGENT_BUS_STARTUP_STALL_SEC".into(), "90".into()),
             (
                 "AGENT_BUS_DIR".into(),
                 repo.join(".agent-bus").into_os_string(),
@@ -142,7 +143,7 @@ impl Harness {
     fn agent(&self, name: &str, column: &str) -> Option<String> {
         self.db()
             .query_row(
-                &format!("SELECT {column} FROM agents WHERE name = ?1"),
+                &format!("SELECT CAST({column} AS TEXT) FROM agents WHERE name = ?1"),
                 [name],
                 |r| r.get(0),
             )
@@ -734,12 +735,175 @@ async fn scenario(h: &Harness) {
     .await;
     println!("  worktree clean, task cancelled, codex-1 told ✓");
 
-    step("A worker dies mid-task → wait_for_tasks reports it once; cancel_task cleans up");
+    step("An assigned worker that never starts warns once, with its pane tail");
     out = call!(lead, "delegate_task", {"title": "Add div", "brief": "Add a div(a, b) function to app.js, exported like the others."});
     has!(out, "Task #3 assigned to codex-1");
+    let state = Connection::open(h.repo.join(".agent-bus/bus.db")).unwrap();
+    let threshold: String = state
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'startup_stall_sec'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(threshold, "90", "up must persist the startup threshold");
+    state
+        .execute_batch(
+            "UPDATE tasks SET created_at = datetime('now','-95 seconds') WHERE id = 3;
+        UPDATE agents SET launched_at = datetime('now','-95 seconds') WHERE name = 'codex-1';
+        UPDATE meta SET value = '0' WHERE key = 'startup_stall_sec';",
+        )
+        .unwrap();
+    out = call!(lead, "wait_for_tasks", {"timeout_sec": 5});
+    lacks!(out, "has not picked up");
+    state
+        .execute(
+            "UPDATE meta SET value = '90' WHERE key = 'startup_stall_sec'",
+            [],
+        )
+        .unwrap();
+    out = call!(lead, "wait_for_tasks", {"timeout_sec": 5});
+    has!(out, "codex-1 has not picked up task #3 after");
+    has!(out, "Last lines of its pane:");
+    has!(out, "CODEX GOT");
+    has!(out, "restart_worker (codex_args can be changed there)");
+    out = call!(lead, "wait_for_tasks", {"timeout_sec": 5});
+    lacks!(out, "has not picked up");
+    let warnings: i64 = state
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE kind = 'worker_not_started' AND task_id = 3",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(warnings, 1);
+
+    step("Codex exits; restart_worker keeps its pane, task, branch, changes and index");
+    fs::write(wt.join("restart-kept.txt"), "keep staged work\n").unwrap();
+    h.sh("git", &["add", "restart-kept.txt"], &wt);
+    append(wt.join("app.js"), "// keep unstaged work\n");
+    let index_before = fs::read(Path::new(
+        h.sh("git", &["rev-parse", "--git-path", "index"], &wt)
+            .trim(),
+    ))
+    .unwrap();
+    state
+        .execute("UPDATE tasks SET stall_nudges = 2 WHERE id = 3", [])
+        .unwrap();
+    h.tmux(&["send-keys", "-t", &worker_pane, "C-d"]);
+    wait_for(
+        || h.agent("codex-1", "status").as_deref() == Some("stopped"),
+        "Codex exits but its shell pane stays",
+    )
+    .await;
+    out = call!(lead, "wait_for_tasks", {"timeout_sec": 5});
+    has!(out, "codex-1 stopped while task #3");
+    has!(out, "restart_worker to relaunch it on the same task");
+    lacks!(out, "has not picked up");
+    let launched_before = h.agent("codex-1", "launched_at").unwrap();
+    out = call!(lead, "restart_worker", {"worker": "codex-1", "codex_args": "-p cx"});
+    has!(out, &format!("Restarted codex-1 in pane {worker_pane}"));
+    has!(out, "It will pick up task #3");
+    assert_eq!(
+        h.agent("codex-1", "pane_id").as_deref(),
+        Some(worker_pane.as_str())
+    );
+    assert_eq!(h.agent("codex-1", "status").as_deref(), Some("busy"));
+    assert_eq!(h.agent("codex-1", "current_task").as_deref(), Some("3"));
+    assert_eq!(h.agent("codex-1", "worktree").as_deref(), wt.to_str());
+    assert_eq!(
+        h.agent("codex-1", "branch").as_deref(),
+        Some("agent/codex-1")
+    );
+    assert_ne!(h.agent("codex-1", "launched_at").unwrap(), launched_before);
+    assert_eq!(h.task_status(3), "assigned");
+    let nudges: i64 = state
+        .query_row("SELECT stall_nudges FROM tasks WHERE id = 3", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(nudges, 0);
+    assert_eq!(read(wt.join("restart-kept.txt")), "keep staged work\n");
+    has!(read(wt.join("app.js")), "// keep unstaged work");
+    assert_eq!(
+        fs::read(Path::new(
+            h.sh("git", &["rev-parse", "--git-path", "index"], &wt)
+                .trim()
+        ))
+        .unwrap(),
+        index_before
+    );
+    let saved_args: String = state
+        .query_row("SELECT value FROM meta WHERE key = 'codex_args'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(saved_args, "-p cx");
+    has!(read(h.repo.join(".agent-bus/run/codex-1.sh")), "-p cx");
+    h.pane_has(
+        &worker_pane,
+        "CODEX started",
+        "Codex restarts in the existing pane",
+    )
+    .await;
+    has!(read(wt.join(".fake-codex-args")), "-p\ncx");
+    out = call!(lead, "wait_for_tasks", {"timeout_sec": 5});
+    lacks!(out, "has not picked up");
+    state
+        .execute(
+            "UPDATE meta SET value = '1' WHERE key = 'startup_stall_sec'",
+            [],
+        )
+        .unwrap();
+    out = call!(lead, "wait_for_tasks", {"timeout_sec": 5});
+    has!(out, "codex-1 has not picked up task #3");
+    let warnings: i64 = state
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE kind = 'worker_not_started' AND task_id = 3",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(warnings, 2, "a restart permits another startup warning");
+    state
+        .execute(
+            "UPDATE meta SET value = '90' WHERE key = 'startup_stall_sec'",
+            [],
+        )
+        .unwrap();
+    out = call!(worker, "get_task");
+    has!(out, "Add div");
+    assert_eq!(h.task_status(3), "in_progress");
+    out = call!(lead, "restart_worker", {"worker": "codex-1", "codex_args": ""});
+    has!(out, &format!("Restarted codex-1 in pane {worker_pane}"));
+    out = call!(worker, "get_task");
+    has!(out, "Add div");
+    assert_eq!(h.task_status(3), "in_progress");
+    h.pane_has(&worker_pane, "CODEX started", "second restart starts")
+        .await;
+    out = call!(worker, "report_done", {"task_id": 3, "summary": "Preserved the existing staged and unstaged changes."});
+    has!(out, "The lead has been told");
+    out = call!(lead, "request_changes", {"task_id": 3, "feedback": "Please preserve the existing staged changes."});
+    has!(out, "Sent round 1 feedback to codex-1");
+    out = call!(lead, "restart_worker", {"worker": "codex-1"});
+    has!(out, "It will pick up task #3");
+    assert_eq!(h.task_status(3), "changes_requested");
+    out = call!(worker, "get_task");
+    has!(out, "Please preserve the existing staged changes.");
+    assert_eq!(h.task_status(3), "in_progress");
+
+    step("A second exit on the same task reports again; a missing pane is replaced");
     h.tmux(&["kill-pane", "-t", &worker_pane]);
     out = call!(lead, "wait_for_tasks", {"timeout_sec": 5});
     has!(out, "codex-1 stopped while task #3");
+    let stopped: i64 = state
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE kind = 'worker_stopped' AND task_id = 3",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stopped, 2);
     let t0 = Instant::now();
     out = call!(lead, "wait_for_tasks", {"timeout_sec": 5});
     lacks!(out, "stopped while");
@@ -747,9 +911,89 @@ async fn scenario(h: &Harness) {
         t0.elapsed() < Duration::from_secs(4),
         "a dead worker's task is not waited on"
     );
+    out = call!(lead, "restart_worker", {"worker": "codex-1"});
+    has!(out, "It will pick up task #3");
+    let replacement = h.agent("codex-1", "pane_id").unwrap();
+    assert_ne!(replacement, worker_pane);
+    h.pane_has(&replacement, "CODEX started", "missing pane replaced")
+        .await;
+
+    step("Restart leaves a pane with a different owner untouched");
+    h.tmux(&["send-keys", "-t", &replacement, "C-d"]);
+    wait_for(
+        || h.agent("codex-1", "status").as_deref() == Some("stopped"),
+        "replacement Codex exits",
+    )
+    .await;
+    h.tmux(&["set-option", "-p", "-t", &replacement, "@agent", "other"]);
+    let original_process = h.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &replacement,
+        "#{pane_id} #{pane_pid} #{@agent} #{pane_dead}",
+    ]);
+    out = call!(lead, "restart_worker", {"worker": "codex-1"});
+    has!(out, "It will pick up task #3");
+    let owned_pane = h.agent("codex-1", "pane_id").unwrap();
+    assert_ne!(owned_pane, replacement);
+    assert_eq!(
+        h.tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            &replacement,
+            "#{pane_id} #{pane_pid} #{@agent} #{pane_dead}",
+        ]),
+        original_process
+    );
+    assert!(h.capture(&replacement).is_some());
+    h.pane_has(&owned_pane, "CODEX started", "worker gets a new owned pane")
+        .await;
+    fs::remove_file(wt.join(".fake-codex-args")).unwrap();
     out = call!(lead, "cancel_task", {"task_id": 3});
     has!(out, "Task #3 cancelled");
-    println!("  dead worker reported once, then task #3 cancelled ✓");
+    out = call!(lead, "stop_worker", {"worker": "codex-1"});
+    has!(out, "Stopped codex-1");
+
+    step("Delegation revives a stopped clean merged worker instead of creating another");
+    out = call!(lead, "delegate_task", {"title": "Reuse stopped", "brief": "Verify that this task uses the stopped worker and its existing worktree."});
+    has!(out, "Task #4 assigned to codex-1 (restarted worker)");
+    assert_eq!(h.agent("codex-2", "pane_id"), None);
+    assert_eq!(h.agent("codex-1", "worktree").as_deref(), wt.to_str());
+    let revived = h.agent("codex-1", "pane_id").unwrap();
+    h.pane_has(&revived, "CODEX started", "stopped worker revived")
+        .await;
+    fs::remove_file(wt.join(".fake-codex-args")).unwrap();
+    // A stopped worker with an open task is not a revival candidate.
+    assert!(h.cli(&["mark-stopped", "codex-1"]).status.success());
+    out = call!(lead, "delegate_task", {"title": "Avoid open task", "brief": "Use a different worker because the stopped worker still holds an open task."});
+    has!(out, "Task #5 assigned to codex-2 (new worker)");
+    out = call!(lead, "stop_worker", {"worker": "codex-2", "remove_worktree": true});
+    has!(out, "Stopped codex-2");
+    out = call!(lead, "cancel_task", {"task_id": 4});
+    has!(out, "Task #4 cancelled");
+    fs::write(wt.join("dirty.txt"), "do not discard\n").unwrap();
+    out = call!(lead, "delegate_task", {"title": "Avoid dirty worker", "brief": "Use a different worker because the stopped worktree has uncommitted changes."});
+    has!(out, "Task #6 assigned to codex-3 (new worker)");
+    assert_eq!(read(wt.join("dirty.txt")), "do not discard\n");
+    out = call!(lead, "stop_worker", {"worker": "codex-3", "remove_worktree": true});
+    has!(out, "Stopped codex-3");
+    fs::remove_file(wt.join("dirty.txt")).unwrap();
+    h.sh(
+        "git",
+        &["commit", "--allow-empty", "-qm", "unmerged worker commit"],
+        &wt,
+    );
+    out = call!(lead, "delegate_task", {"title": "Avoid unmerged worker", "brief": "Use a different worker because the stopped worker has an unmerged commit."});
+    has!(out, "Task #7 assigned to codex-4 (new worker)");
+    out = call_err!(lead, "restart_worker", {"worker": "lead"});
+    has!(out, "No worker named 'lead'");
+    out = call_err!(lead, "restart_worker", {"worker": "missing"});
+    has!(out, "No worker named 'missing'");
+    out = call_err!(lead, "restart_worker", {"worker": "codex-2"});
+    has!(out, "worktree is missing");
+    drop(state);
 
     step("agent-bus down --remove-worktrees");
     lead.close().await.unwrap();

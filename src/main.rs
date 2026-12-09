@@ -5,6 +5,7 @@ pub mod infra;
 pub mod mcp;
 pub mod prompts;
 
+use crate::core::db::DEFAULT_STARTUP_STALL_SEC;
 use commands::up::{
     BYPASS_CLAUDE_ARGS, BYPASS_CODEX_ARGS, DEFAULT_CHECK_TIMEOUT_SEC, SAFE_CODEX_ARGS,
 };
@@ -38,6 +39,7 @@ Environment (read by `up`):
   AGENT_BUS_CODEX_STEER=0   hold task updates for a busy worker until its turn ends (default: typed at once)
   AGENT_BUS_ENTER_DELAY_MS  default: 700, pause before Enter when typing into a pane
   AGENT_BUS_CHECK_CMD       same as --check
+  AGENT_BUS_STARTUP_STALL_SEC  default: {DEFAULT_STARTUP_STALL_SEC}, warn when a worker has not picked up its task; 0 disables
   AGENT_BUS_CHECK_TIMEOUT_SEC  default: {DEFAULT_CHECK_TIMEOUT_SEC}, the check command is killed after this
 
 Internal commands: mcp, hook <codex-notify|claude-stop|claude-busy>, register-lead, mark-stopped <name>"#,
@@ -175,6 +177,7 @@ mod tests {
             "AGENT_BUS_ENTER_DELAY_MS",
             "AGENT_BUS_CHECK_CMD",
             "AGENT_BUS_CHECK_TIMEOUT_SEC",
+            "AGENT_BUS_STARTUP_STALL_SEC",
         ] {
             assert!(help.contains(name), "help missing {name}");
         }

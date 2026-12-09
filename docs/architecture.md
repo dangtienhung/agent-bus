@@ -17,7 +17,7 @@ src/
     tasks.rs          task operations shared by tools (cancel)
   mcp/              rmcp server and tools
     server.rs         picks the tool set from AGENT_NAME
-    lead_tools.rs     delegate_task, wait_for_tasks, get_task_diff, request_changes, approve_task, cancel_task, ...
+    lead_tools.rs     delegate_task, wait_for_tasks, get_task_diff, request_changes, approve_task, cancel_task, restart_worker, ...
     worker_tools.rs   get_task, report_done, report_blocked
     shared_tools.rs   send_message, read_inbox, list_status
     params.rs         tool input types and descriptions
@@ -69,6 +69,7 @@ assigned ──get_task──► in_progress ──report_done──► done ─
 any open status ──cancel_task / stop_worker──► cancelled
 ```
 
+- `restart_worker` preserves the task, branch, worktree and index, resets `stall_nudges`, regenerates the launch script from current meta, and uses `respawn-pane -k` when the pane exists (otherwise splits from the lead). Optional `codex_args` updates meta for all later launches.
 - `request_changes` is limited by `--max-rounds` (3 by default).
 - The lead answering a blocked task with `send_message` (with `task_id`) moves it back to `in_progress`.
 - `cancel_task` frees the worker, discards its uncommitted changes (`git reset --hard <base> && git clean -fd`) so it can be reused, and tells it to stop. `stop_worker` cancels the worker's open task but keeps its changes.
@@ -81,9 +82,13 @@ A Codex `PostToolUse` hook returning `additionalContext` would be another way in
 
 ## Waiting for workers
 
-`wait_for_tasks` polls the database every 2.5 s. Its default timeout is 110 s: Claude Code only hands the lead what the user typed once the running tool call returns, so a short wait keeps the user from waiting long to be heard. When the call is cancelled (the MCP request's cancellation token, e.g. Esc), the loop stops without reading the inbox, so no event is consumed by a result nobody receives. It is **edge-triggered**: it returns on a new event, that is an unread message for the lead (`task_done`, `task_blocked`, `worker_stopped`, chat), or when nothing is left in flight, or on timeout. A task that was already reported and is still waiting for review is listed under "Still waiting for you" but does not make the next call return at once, so the lead can review one task while it waits for the others.
+`wait_for_tasks` polls the database every 2.5 s. Its default timeout is 110 s: Claude Code only hands the lead what the user typed once the running tool call returns, so a short wait keeps the user from waiting long to be heard. When the call is cancelled (the MCP request's cancellation token, e.g. Esc), the loop stops without reading the inbox, so no event is consumed by a result nobody receives. It is **edge-triggered**: it returns on a new event, that is an unread message for the lead (`task_done`, `task_blocked`, `worker_stopped`, `worker_not_started`, chat), or when nothing is left in flight, or on timeout. A task that was already reported and is still waiting for review is listed under "Still waiting for you" but does not make the next call return at once, so the lead can review one task while it waits for the others.
 
-A worker that dies mid-task never reports. Its launch script runs `mark-stopped`, which posts a `worker_stopped` message once per task; `wait_for_tasks` does the same when it finds the worker's pane gone (e.g. the pane was killed). Tasks of dead workers no longer count as in flight.
+A worker that dies mid-task never reports. Its launch script runs `mark-stopped`, which posts a `worker_stopped` message once per task per launch; `wait_for_tasks` does the same when it finds the worker's pane gone (e.g. the pane was killed). Tasks of dead workers no longer count as in flight.
+
+Each launch records `agents.launched_at` (an additive nullable column, migrated for existing databases). Launches and messages use fractional UTC timestamps so a quick restart can produce a new event on the same task. `has_message_since` suppresses lifecycle notices only at or after that launch; old rows without a launch time retain the once-per-task guard.
+
+For a live worker still holding an `assigned` task, `wait_for_tasks` posts one `worker_not_started` lead message per launch after `AGENT_BUS_STARTUP_STALL_SEC` (default 90, `0` disables). `up` validates and saves it as `meta.startup_stall_sec`; old databases default to 90. SQL measures age from the later of task creation and launch. The message includes up to 15 final pane lines (1,500 characters); capture errors do not fail the wait. Dead workers get `worker_stopped` instead.
 
 ## Permissions
 
@@ -96,4 +101,4 @@ By default the lead runs with `--dangerously-skip-permissions` and workers with 
 - **Merge check.** Other tasks may be merged while one is running. `get_task_diff` wraps the snapshot in a throwaway commit on top of the task's base (`commit-tree`) and runs `git merge-tree --write-tree` against the main branch: a merge computed in the object store only, with no worktree, index or ref touched (git ≥ 2.38). It reports a clean merge or the conflicting paths.
 - **Updating a task's base.** `request_changes` with `update_base: true` moves the worker's changes onto the latest main branch (`move_changes_onto`): snapshot, `merge-tree`, `reset --hard` to the main branch, `read-tree -u --reset` of the merged tree, then `reset` so the work shows as uncommitted again. Conflicting files keep markers labelled with the branch name and "your changes". `tasks.base_commit` becomes the new base and `review_tree` is cleared, so later diffs show only the task's own work.
 - `approve_task` refuses to merge when the main repo is no longer on the branch `up` started on, or when the merge check finds a conflict (nothing is committed, so the worker can still fix it). Then it runs the project check, if `up --check` / `AGENT_BUS_CHECK_CMD` set one: `bash -c` in the worktree, in its own process group, killed after `AGENT_BUS_CHECK_TIMEOUT_SEC` (600 s) or when the call is cancelled, without blocking the MCP server. A failure returns the last 4,000 characters of output and commits nothing. Otherwise it commits everything in the worktree on the worker branch, then runs `git merge --no-ff` into that branch. If that merge still conflicts, it runs `git merge --abort` and reports the conflicting files.
-- A worker is reused only when its pane is alive, it holds no task, its worktree is clean and its branch is already merged into `HEAD`. Before a new task, its worktree is hard-reset to the main repo's `HEAD`.
+- A running worker is reused only when its pane is alive, it holds no task, its worktree is clean and its branch is already merged into `HEAD`. If none qualifies, delegation revives the lowest-numbered stopped worker with no open task, an existing clean worktree and a merged branch, subject to the same active-worker limit as a new launch. Before a new task, either reusable worktree is hard-reset to the main repo's `HEAD`; explicit `restart_worker` never resets it.

@@ -31,7 +31,7 @@ on branch `agent/<worker>`. Approved work is merged into `{main_branch}`.
    and how to test. One task per worker at a time.
 3. **Wait** with `wait_for_tasks`. It returns as soon as a task is `done` or `blocked`, or on timeout
    (then call it again). Answer a blocked worker with `send_message` (set task_id).
-   If a worker looks stuck, look at its terminal with `peek_worker`.
+   If a worker stopped or is stuck, inspect it with `peek_worker`, fix the cause and use `restart_worker` instead of spawning a new worker.
 4. **Review** each finished task: call `get_task_diff`. It lists the changed files; small patches come
    inline, larger ones only as a list, so request the patches you need with `files`. In later rounds it
    shows only what changed since your feedback. Read files inside the task's worktree path and run

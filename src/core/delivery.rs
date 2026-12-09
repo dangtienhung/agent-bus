@@ -21,6 +21,7 @@ fn describe(message: &Message) -> String {
         "task_done" => format!("{} finished", message.from_agent),
         "task_blocked" => format!("{} is blocked on", message.from_agent),
         "worker_stalled" => format!("{} stopped without reporting", message.from_agent),
+        "worker_not_started" => format!("{} has not started", message.from_agent),
         "worker_stopped" => format!("{} exited", message.from_agent),
         "task_assigned" => "new".into(),
         "changes_requested" => "review feedback for".into(),
@@ -123,6 +124,14 @@ mod tests {
         blocked.task_id = Some(8);
         assert_eq!(summarize(&[message("task_done"), blocked], true), "[agent-bus] codex-1 finished task #7; codex-2 is blocked on task #8. Call wait_for_tasks (it returns immediately) and/or read_inbox, then continue the review workflow.");
     }
+    #[test]
+    fn startup_notice_describes_the_worker() {
+        assert_eq!(
+            describe(&message("worker_not_started")),
+            "codex-1 has not started task #7"
+        );
+    }
+
     #[test]
     fn worker_notices_name_the_tool_to_call() {
         let lead = |kind| {
