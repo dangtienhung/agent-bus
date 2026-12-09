@@ -39,6 +39,8 @@
     "test": "npm run build && npm run test:unit && npm run test:e2e",
     "test:unit": "node --test test/unit.test.mjs",
     "test:e2e": "node test/e2e.mjs",
+    "test:e2e:rust": "cd rust && cargo build --release && cd .. && AGENT_BUS_BIN=rust/target/release/agent-bus node test/e2e.mjs",
+    "tools:diff": "npm run build && node test/tools-list.mjs > /tmp/ab-tools-node.json && (cd rust && cargo build --release) && node test/tools-list.mjs rust/target/release/agent-bus > /tmp/ab-tools-rust.json && diff -u /tmp/ab-tools-node.json /tmp/ab-tools-rust.json",
     "prepublishOnly": "npm test",
     "demo": "bash scripts/demo.sh"
   },
