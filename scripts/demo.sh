@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Try agent-bus on a small sample project, with real Claude Code and Codex.
 #
-#   npm run demo                      # sample repo in ~/agent-bus-demo, then opens the tmux session
-#   npm run demo -- ~/somewhere       # another location
-#   npm run demo -- --reset           # throw the sample repo away and start again
-#   npm run demo -- --safe            # any other flag is passed to `agent-bus up`
+# Usage: bash scripts/demo.sh [--reset] [path] [flags for up]
+#
+#   bash scripts/demo.sh                 # sample repo in ~/agent-bus-demo, then opens the tmux session
+#   bash scripts/demo.sh ~/somewhere     # another location
+#   bash scripts/demo.sh --reset         # throw the sample repo away and start again
+#   bash scripts/demo.sh --safe          # any other flag is passed to `agent-bus up`
 #
 # The agents run inside the sample repo only. Nothing is pushed anywhere.
 set -euo pipefail
@@ -18,7 +20,7 @@ for ((i = 0; i < ${#args[@]}; i++)); do
   a="${args[$i]}"
   case "$a" in
     --reset) reset=1 ;;
-    -h | --help) sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     # Flags of `agent-bus up` that take a value: keep the value with the flag.
     --max-workers | --max-rounds | --session | --check) up_args+=("$a" "${args[$((i + 1))]:-}"); i=$((i + 1)) ;;
     -*) up_args+=("$a") ;;
@@ -26,7 +28,7 @@ for ((i = 0; i < ${#args[@]}; i++)); do
   esac
 done
 has_arg() { local x; for x in ${up_args[@]+"${up_args[@]}"}; do [[ "$x" == "$1" ]] && return 0; done; return 1; }
-has_arg --check || up_args+=(--check "npm test")
+has_arg --check || up_args+=(--check "cargo test")
 has_arg --max-workers || up_args+=(--max-workers 2)
 
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
@@ -34,9 +36,6 @@ die() { printf '\033[31m✘ %s\033[0m\n' "$*" >&2; exit 1; }
 
 # ── Requirements
 say "▶ Checking requirements"
-command -v node >/dev/null || die "Node.js is not installed (need 22 or later)."
-major="$(node -p 'process.versions.node.split(".")[0]')"
-((major >= 22)) || die "Node.js $(node --version) is too old: the sample project needs 22 or later."
 command -v cargo >/dev/null || die "Rust is not installed. Install the Rust toolchain from https://rustup.rs/."
 command -v git >/dev/null || die "git is not installed."
 command -v tmux >/dev/null || die "tmux is not installed (macOS: brew install tmux, Debian/Ubuntu: apt install tmux)."
@@ -59,7 +58,7 @@ fi
 if [[ -z "${AGENT_BUS_CODEX_BIN:-}" ]]; then
   command -v codex >/dev/null || die "Codex CLI not found. Install Codex, then codex login (or set AGENT_BUS_CODEX_BIN)."
 fi
-echo "  node $(node --version), $(git --version), $(tmux -V)"
+echo "  $(cargo --version), $(git --version), $(tmux -V)"
 echo "  claude: $AGENT_BUS_CLAUDE_BIN"
 echo "  codex:  ${AGENT_BUS_CODEX_BIN:-$(command -v codex)}"
 
@@ -72,7 +71,7 @@ cli="$here/target/release/agent-bus"
 # ── Sample repo
 marker=".git/agent-bus-demo"
 if [[ -e "$dir" && ! -e "$dir/$marker" ]] && [[ -n "$(ls -A "$dir" 2>/dev/null)" ]]; then
-  die "$dir exists and is not an agent-bus demo. Pass another folder: npm run demo -- /path/to/new/folder"
+  die "$dir exists and is not an agent-bus demo. Pass another folder: bash scripts/demo.sh /path/to/new/folder"
 fi
 if ((reset)) && [[ -e "$dir/$marker" ]]; then
   say "▶ Removing the old sample repo"
@@ -82,47 +81,71 @@ fi
 
 if [[ ! -e "$dir/$marker" ]]; then
   say "▶ Creating the sample repo in $dir"
-  mkdir -p "$dir/src" "$dir/test"
+  mkdir -p "$dir/src"
   cd "$dir"
-  cat >package.json <<'EOF'
-{
-  "name": "agent-bus-demo",
-  "private": true,
-  "type": "module",
-  "scripts": { "test": "node --test \"test/**/*.test.js\"" }
-}
+  cat >Cargo.toml <<'EOF'
+[package]
+name = "agent-bus-demo"
+version = "0.1.0"
+edition = "2021"
 EOF
   cat >README.md <<'EOF'
 # agent-bus demo
 
-A tiny project for trying agent-bus. No dependencies: `npm test` runs Node's built-in test runner.
+A tiny Rust crate for trying agent-bus. No dependencies: `cargo test` runs its unit tests.
 
-- `src/math.js`: arithmetic helpers
-- `src/strings.js`: string helpers
+- `src/math.rs`: arithmetic helpers and tests
+- `src/strings.rs`: string helpers and tests
+- `src/lib.rs`: module declarations
 EOF
-  cat >src/math.js <<'EOF'
-export const add = (a, b) => a + b;
-export const sub = (a, b) => a - b;
+  cat >src/lib.rs <<'EOF'
+pub mod math;
+pub mod strings;
 EOF
-  cat >src/strings.js <<'EOF'
-export const capitalize = (s) => s.charAt(0).toUpperCase() + s.slice(1);
-EOF
-  cat >test/math.test.js <<'EOF'
-import { test } from "node:test";
-import assert from "node:assert/strict";
-import { add, sub } from "../src/math.js";
+  cat >src/math.rs <<'EOF'
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
 
-test("add", () => assert.equal(add(2, 3), 5));
-test("sub", () => assert.equal(sub(5, 3), 2));
-EOF
-  cat >test/strings.test.js <<'EOF'
-import { test } from "node:test";
-import assert from "node:assert/strict";
-import { capitalize } from "../src/strings.js";
+pub fn sub(a: i64, b: i64) -> i64 {
+    a - b
+}
 
-test("capitalize", () => assert.equal(capitalize("hello"), "Hello"));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_works() {
+        assert_eq!(add(2, 3), 5);
+    }
+
+    #[test]
+    fn sub_works() {
+        assert_eq!(sub(5, 3), 2);
+    }
+}
 EOF
-  printf 'node_modules/\n' >.gitignore
+  cat >src/strings.rs <<'EOF'
+pub fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capitalize_works() {
+        assert_eq!(capitalize("hello"), "Hello");
+    }
+}
+EOF
+  printf 'target/\n' >.gitignore
   git init -q -b main
   git add -A
   git -c user.name="${GIT_AUTHOR_NAME:-agent-bus demo}" -c user.email="${GIT_AUTHOR_EMAIL:-demo@agent-bus.local}" \
@@ -139,13 +162,13 @@ cat <<'EOF'
   - The first time, Claude may ask you to trust the folder and to accept --dangerously-skip-permissions.
   - Then type a request into the lead pane, for example:
 
-      Add mul(a, b) and div(a, b) to src/math.js (div throws on division by zero) and
-      slugify(s) to src/strings.js, each with tests. Split the work between 2 workers.
+      Add mul(a, b) and div(a, b) to src/math.rs (div returns an error on division by zero) and
+      slugify(s) to src/strings.rs, each with tests. Split the work between 2 workers.
 
-  - Before each merge, `npm test` runs in the worker's worktree (--check).
+  - Before each merge, `cargo test` runs in the worker's worktree (--check).
   - Watch from another terminal:  cd DIR && CLI status
   - Detach: Ctrl-b d.  Stop everything: cd DIR && CLI down --remove-worktrees
-  - Start over: npm run demo -- --reset
+  - Start over: bash scripts/demo.sh --reset
 
 EOF
 echo "  (DIR = $dir, CLI = $cli)"

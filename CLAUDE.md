@@ -14,14 +14,13 @@ The project is in English: code, comments, CLI output, tool results, prompts and
 cargo build
 cargo test
 cargo clippy --all-targets -- -D warnings
-npm install          # Node dependencies for acceptance tests only
-npm run test:e2e     # release build, then the Node-driven acceptance scenario
+cargo test --test e2e -- --nocapture  # show the end-to-end scenario steps
 cargo test notices # filter Rust unit tests by name
-REAL_CODEX=$(command -v codex) npm run test:e2e  # also validate generated -c overrides with Codex
+REAL_CODEX=$(command -v codex) cargo test --test e2e  # also validate generated -c overrides with Codex
 ```
 
-- Rust unit tests live beside the implementation in `#[cfg(test)]` modules, including MCP cancellation and schema checks. `test/e2e.mjs` is **one sequential scenario** (individual steps cannot be run alone). It needs Node.js ≥ 22, `tmux` and `git`, uses a private tmux server (`TMUX_TMPDIR`), real git and real MCP; Claude and Codex are fake scripts that echo what is typed into their pane, and the test plays both agents through MCP clients.
-- The test asserts on **exact strings**: tool results (`is done`, `Task #2 assigned to codex-1`, `merged`) and pane notices (`[agent-bus] codex-1 finished task #1`, `review feedback for task #1. Call get_task now.`). Changing wording in `src/mcp/` or `src/core/delivery.rs` means updating the test.
+- `cargo test` runs unit tests beside the implementation in `#[cfg(test)]` modules, including MCP cancellation and schema checks, and the end-to-end test in `tests/e2e.rs`. That test is **one sequential scenario** (individual steps cannot be run alone). It uses a private tmux server (`TMUX_TMPDIR`), real git and real MCP; Claude and Codex are fake scripts that echo what is typed into their pane, and the test plays both agents through MCP clients. The scenario is skipped with a message when `tmux` is not installed. Set `AGENT_BUS_BIN=/path/to/agent-bus` to test another binary.
+- The test asserts on **exact strings**: tool results (`is done`, `Task #2 assigned to codex-1`, `merged`) and pane notices (`[agent-bus] codex-1 finished task #1`, `review feedback for task #1. Call get_task now.`). Changing wording in `src/mcp/` or `src/core/delivery.rs` means updating `tests/e2e.rs`.
 
 ## Layout
 
@@ -33,7 +32,7 @@ REAL_CODEX=$(command -v codex) npm run test:e2e  # also validate generated -c ov
 
 **The `meta` table is the session config**, written once by `commands/up.rs`: `root`, `main_branch`, the absolute `cli` path, `codex_args`, `path_env`, `tmux_socket`, `lead_pane`, etc. Code running under Codex (MCP server, `notify` hook) has a filtered env and no `$TMUX`, so it reads `meta`, and `infra/tmux.rs` always talks to the saved socket (`-S`).
 
-**`meta.cli` is the absolute path of the running binary (`context::self_exe()`).** It is baked into `run/lead.sh`, `run/codex-N.sh`, `claude-mcp.json` and hook commands. No `meta.node` is written; generated commands invoke the binary directly. After a code change, rebuild and restart running agents so they use the new build.
+**`meta.cli` is the absolute path of the running binary (`context::self_exe()`).** It is baked into `run/lead.sh`, `run/codex-N.sh`, `claude-mcp.json` and hook commands. Generated commands invoke the binary directly. After a code change, rebuild and restart running agents so they use the new build.
 
 **User config is never modified.** The lead gets `--mcp-config`, `--settings` (Stop/UserPromptSubmit hooks, `mcp__agent-bus` permission) and `--append-system-prompt`; workers get `-c` overrides built in `core/workers.rs` (`codex_overrides`, quoted with `toml_str`/`shq` from `infra/shell.rs`).
 
