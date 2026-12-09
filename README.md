@@ -30,8 +30,6 @@ cargo install --git https://github.com/dangtienhung/agent-bus
 agent-bus --version
 ```
 
-The installed binary needs no Node.js runtime. Node.js ≥ 22 is needed only for the acceptance tests and the optional JavaScript demo.
-
 ### Install the `/worker-codex` skill
 
 The lead's system prompt already tells Claude to delegate code changes. The `worker-codex` skill spells out the workflow: investigate, split, brief, review and merge. Once installed, Claude follows it whenever you ask for a code change in an agent-bus session, or when you type `/worker-codex <request>`.
@@ -85,15 +83,15 @@ The Claude lead opens on the left. Type a request into that pane:
 To try a sample project, run this from the agent-bus source folder:
 
 ```bash
-npm run demo
+bash scripts/demo.sh
 ```
 
-The demo needs Node.js ≥ 22 for its sample project. It checks prerequisites, builds agent-bus with Cargo, creates a sample repo in `~/agent-bus-demo` and opens the tmux session there. The sample has two modules, `node --test` tests and no dependencies. The demo starts with `--check "npm test"` and 2 workers, and prints a request to paste into the lead pane. The agents only work inside that folder.
+The demo checks prerequisites, builds agent-bus with Cargo, creates a sample Rust crate in `~/agent-bus-demo` and opens the tmux session there. The sample has two modules, unit tests and no dependencies. The demo starts with `--check "cargo test"` and 2 workers, and prints a request to paste into the lead pane. The agents only work inside that folder.
 
 ```bash
-npm run demo -- --reset          # start again from a fresh sample repo
-npm run demo -- ~/elsewhere      # put the sample repo somewhere else
-npm run demo -- --safe           # other flags go to agent-bus up
+bash scripts/demo.sh --reset          # start again from a fresh sample repo
+bash scripts/demo.sh ~/elsewhere      # put the sample repo somewhere else
+bash scripts/demo.sh --safe           # other flags go to agent-bus up
 ```
 
 If `claude` is a shell alias or function, the script looks for the real binary. Set `AGENT_BUS_CLAUDE_BIN=/path/to/claude` if it picks the wrong one.
@@ -238,7 +236,7 @@ The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in
 
 ## Limitations
 
-- **Tested end to end with real tmux, git and MCP**, but with Claude and Codex replaced by fake agents (`npm run test:e2e`). The `-c` overrides have been parsed successfully by a real Codex. On your first run with real agents, check that the `[agent-bus] ...` line typed into a TUI is submitted; if not, raise `AGENT_BUS_ENTER_DELAY_MS`.
+- **Tested end to end with real tmux, git and MCP**, but with Claude and Codex replaced by fake agents (`cargo test --test e2e -- --nocapture`). The `-c` overrides have been parsed successfully by a real Codex. On your first run with real agents, check that the `[agent-bus] ...` line typed into a TUI is submitted; if not, raise `AGENT_BUS_ENTER_DELAY_MS`.
 - If you are typing into a worker pane at the moment the bus types a notice, the two texts get mixed. Type into the lead pane, not into workers. Notices can reach a worker at any time, not only between turns.
 - Mid-turn updates rely on Codex's TUI: Enter while it works adds the text to the running turn (Codex 0.166 does this by default). An older Codex that queues the text instead still gets it, at the end of the turn.
 - `-c notify=...` overrides the `notify` in your `~/.codex/config.toml`, **only for worker sessions**.

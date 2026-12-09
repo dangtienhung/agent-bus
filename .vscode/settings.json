@@ -3,8 +3,7 @@
   "files.watcherExclude": {
     "**/.agent-bus/**": true,
     "**/.claude/worktrees/**": true,
-    "**/target/**": true,
-    "**/node_modules/**": true
+    "**/target/**": true
   },
   "search.exclude": {
     "**/.agent-bus/**": true,

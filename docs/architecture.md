@@ -26,9 +26,8 @@ src/
   hooks/            Codex notify and Claude Code Stop / UserPromptSubmit hooks
   prompts/          lead system prompt, worker start prompt and rules
   infra/            thin wrappers around external tools: git, tmux, child processes
-test/
-  e2e.mjs           Node-driven end-to-end scenario with fake agents
-  tools-list.mjs    normalized lead and worker tool lists for a supplied binary
+tests/
+  e2e.rs            end-to-end scenario with real tmux, git and MCP and fake agents
 ```
 
 Rust unit tests live in `#[cfg(test)]` modules beside the implementation.
@@ -47,7 +46,7 @@ Dependencies point one way: `commands`, `mcp`, `hooks` → `core` → `infra`; `
 | `lead-prompt.md`, `claude-mcp.json`, `claude-settings.json` | generated Claude flags |
 | `logs/hooks.log` | errors raised inside hooks |
 
-The `meta` table holds the session configuration written once by `up`: repo root, main branch, worker and review limits, the absolute path of the running binary (`context::self_exe()`, stored as `meta.cli`), Codex arguments, `PATH`, the project check command, and the tmux socket. Processes started by Codex run with a filtered environment and without `$TMUX`, so they read everything from `meta` and talk to tmux through the saved socket. Generated scripts, hook commands and MCP clients invoke the binary directly; there is no `meta.node`.
+The `meta` table holds the session configuration written once by `up`: repo root, main branch, worker and review limits, the absolute path of the running binary (`context::self_exe()`, stored as `meta.cli`), Codex arguments, `PATH`, the project check command, and the tmux socket. Processes started by Codex run with a filtered environment and without `$TMUX`, so they read everything from `meta` and talk to tmux through the saved socket. Generated scripts, hook commands and MCP clients invoke the binary directly.
 
 ## Waking agents up
 

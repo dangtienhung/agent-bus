@@ -6,7 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
-- Rewritten in Rust as a single binary; install with `cargo install --git https://github.com/dangtienhung/agent-bus`. Node.js is needed only for the acceptance tests and optional JavaScript demo.
+- End-to-end test ported to Rust (`tests/e2e.rs`); Node.js is no longer needed for development, and the demo sample is a Rust crate.
+- Rewritten in Rust as a single binary; install with `cargo install --git https://github.com/dangtienhung/agent-bus`.
 - `wait_for_tasks` defaults to a 110 s timeout (was 600 s), so what the user types while the lead waits reaches it within about two minutes.
 - **`get_task_diff` uses far fewer tokens on large changes.** It lists changed files with line counts and only includes the patch when it is small (≤ 12,000 characters); otherwise the lead asks for specific `files`. After `request_changes`, it shows only what changed since the lead's last review (`scope: "full"` for everything).
 - `get_task_diff` no longer modifies the worker's git index (it used `git add --intent-to-add`); it diffs snapshots built in a temporary index.
@@ -19,7 +20,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 
 - `worker-codex` Claude Code skill (`skills/worker-codex`): the full delegate-review-merge workflow, so the lead hands code changes to Codex instead of writing them. The lead prompt now says code changes go to workers and asks the lead to say why when it does a request itself.
-- `npm run demo`: builds agent-bus, creates a sample repo and opens a session on it, to try the tool with real agents.
+- `bash scripts/demo.sh`: builds agent-bus, creates a sample repo and opens a session on it, to try the tool with real agents.
 - **Workers get task updates mid-turn.** `amend_task`, `cancel_task` and lead messages are typed into a busy worker's pane at once; Codex injects them into the turn it is running instead of the worker finishing the old version first. `AGENT_BUS_CODEX_STEER=0` restores the old behaviour.
 - **Conflicts are found before approval.** `get_task_diff` reports whether the task still merges cleanly into the main branch (`git merge-tree`, git ≥ 2.38). `request_changes` with `update_base: true` moves the worker's changes onto the latest main branch and leaves conflict markers for the worker to resolve. `approve_task` refuses, without committing, when the merge would conflict.
 - **Project check before merging.** `agent-bus up --check "<cmd>"` (or `AGENT_BUS_CHECK_CMD`) runs the command in the worker's worktree on `approve_task`; a failure refuses the approval and returns the end of the output. `skip_check` overrides it. Timeout: `AGENT_BUS_CHECK_TIMEOUT_SEC` (600 s).
