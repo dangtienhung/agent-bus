@@ -11,10 +11,11 @@ use crate::infra::{
     shell::{shq, toml_str},
 };
 use crate::prompts::worker::worker_start_prompt;
-use rusqlite::params;
+use rusqlite::{params, Transaction, TransactionBehavior};
 use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
 
 pub const WORKER_PREFIX: &str = "codex-";
+pub const DEFAULT_TASK_BUDGET_MIN: i64 = 60;
 pub fn branch_for(name: &str) -> String {
     format!("agent/{name}")
 }
@@ -344,6 +345,41 @@ pub fn report_worker_not_started(task: &db::Task) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+pub fn report_task_over_budget(task: &db::Task) -> anyhow::Result<bool> {
+    report_task_over_budget_in_db(&ctx()?.db(), task)
+}
+
+fn report_task_over_budget_in_db(db: &db::Db, task: &db::Task) -> anyhow::Result<bool> {
+    if !WORKING_TASK_STATUSES.contains(&task.status) {
+        return Ok(false);
+    }
+    let budget = db::get_meta(db, "task_budget_min")?
+        .map(|s| s.parse::<i64>())
+        .transpose()?
+        .unwrap_or(DEFAULT_TASK_BUDGET_MIN);
+    if budget == 0 {
+        return Ok(false);
+    }
+    let age: Option<i64> = db.query_row(
+        "SELECT strftime('%s','now') - strftime('%s', ?)",
+        [&task.created_at],
+        |row| row.get(0),
+    )?;
+    let Some(age) = age.filter(|age| *age > budget.saturating_mul(60)) else {
+        return Ok(false);
+    };
+    let transaction = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    if db::has_message(&transaction, LEAD, "task_over_budget", task.id)? {
+        return Ok(false);
+    }
+    db::post_message(&transaction, &NewMessage {
+        from: &task.worker, to: LEAD, kind: "task_over_budget", task_id: Some(task.id),
+        body: &format!("Task #{} ({}) has been open for {} min, over the {budget} min budget (review round {}). Check it with peek_worker; amend_task to narrow it, or cancel_task.", task.id, task.worker, age / 60, task.review_round),
+    })?;
+    transaction.commit()?;
+    Ok(true)
+}
+
 pub fn reusable(a: &Agent) -> Reuse {
     let check = || -> anyhow::Result<Option<String>> {
         let c = ctx()?;
@@ -468,6 +504,104 @@ pub fn stop_worker(name: &str, remove_wt: bool) -> anyhow::Result<String> {
 mod tests {
     use super::*;
     use crate::core::db::AgentStatus;
+
+    fn budget_task(age: &str) -> (tempfile::TempDir, db::Db, db::Task) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_db(dir.path()).unwrap();
+        let id = db::create_task(
+            &db,
+            &db::NewTask {
+                title: "budget test",
+                brief: "brief",
+                worker: "codex-1",
+                base: "abc",
+            },
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE tasks SET created_at = datetime('now', ?), review_round = 3 WHERE id = ?",
+            params![age, id],
+        )
+        .unwrap();
+        let task = db::get_task(&db, id).unwrap().unwrap();
+        (dir, db, task)
+    }
+
+    #[test]
+    fn task_budget_under_budget_does_not_report() {
+        let (_dir, db, task) = budget_task("-59 minutes");
+        assert!(!report_task_over_budget_in_db(&db, &task).unwrap());
+        assert!(db::task_messages(&db, LEAD, "task_over_budget", task.id)
+            .unwrap()
+            .is_empty());
+        db::set_meta(&db, "task_budget_min", "120").unwrap();
+        assert!(!report_task_over_budget_in_db(&db, &task).unwrap());
+    }
+
+    #[test]
+    fn task_budget_reports_once_even_after_reading_and_review() {
+        let (_dir, db, mut task) = budget_task("-61 minutes");
+        assert!(report_task_over_budget_in_db(&db, &task).unwrap());
+        let messages = db::read_inbox(&db, LEAD).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].kind, "task_over_budget");
+        assert_eq!(messages[0].task_id, Some(task.id));
+        assert!(messages[0].body.contains("codex-1"));
+        assert!(messages[0]
+            .body
+            .contains("61 min, over the 60 min budget (review round 3)"));
+        assert!(messages[0].body.contains("peek_worker; amend_task"));
+        assert!(messages[0].body.contains("cancel_task"));
+        for status in WORKING_TASK_STATUSES {
+            db.execute(
+                "UPDATE tasks SET status = ?, review_round = 4 WHERE id = ?",
+                params![status.as_str(), task.id],
+            )
+            .unwrap();
+            task = db::get_task(&db, task.id).unwrap().unwrap();
+            assert!(!report_task_over_budget_in_db(&db, &task).unwrap());
+        }
+        assert_eq!(
+            db::task_messages(&db, LEAD, "task_over_budget", task.id)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn task_budget_zero_disables_reporting() {
+        let (_dir, db, task) = budget_task("-2 days");
+        db::set_meta(&db, "task_budget_min", "0").unwrap();
+        assert!(!report_task_over_budget_in_db(&db, &task).unwrap());
+        assert!(db::task_messages(&db, LEAD, "task_over_budget", task.id)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn task_budget_finished_or_blocked_tasks_do_not_report() {
+        let (_dir, db, task) = budget_task("-2 days");
+        for status in [
+            TaskStatus::Done,
+            TaskStatus::Blocked,
+            TaskStatus::Approved,
+            TaskStatus::Merged,
+            TaskStatus::Cancelled,
+        ] {
+            db.execute(
+                "UPDATE tasks SET status = ? WHERE id = ?",
+                params![status.as_str(), task.id],
+            )
+            .unwrap();
+            let task = db::get_task(&db, task.id).unwrap().unwrap();
+            assert!(!report_task_over_budget_in_db(&db, &task).unwrap());
+        }
+        assert!(db::task_messages(&db, LEAD, "task_over_budget", task.id)
+            .unwrap()
+            .is_empty());
+    }
+
     fn agent() -> Agent {
         Agent {
             name: "codex-1".into(),

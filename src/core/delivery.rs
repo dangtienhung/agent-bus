@@ -22,6 +22,7 @@ fn describe(message: &Message) -> String {
         "task_blocked" => format!("{} is blocked on", message.from_agent),
         "worker_stalled" => format!("{} stopped without reporting", message.from_agent),
         "worker_not_started" => format!("{} has not started", message.from_agent),
+        "task_over_budget" => format!("{} is over the time budget for", message.from_agent),
         "worker_stopped" => format!("{} exited", message.from_agent),
         "task_assigned" => "new".into(),
         "changes_requested" => "review feedback for".into(),
@@ -129,6 +130,10 @@ mod tests {
         assert_eq!(
             describe(&message("worker_not_started")),
             "codex-1 has not started task #7"
+        );
+        assert_eq!(
+            describe(&message("task_over_budget")),
+            "codex-1 is over the time budget for task #7"
         );
     }
 
