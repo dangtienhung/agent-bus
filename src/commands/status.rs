@@ -78,6 +78,11 @@ pub fn status() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    if super::args::flag(&args, "--progress") {
+        locate_bus_dir()?;
+        print!("{}", crate::core::progress::render_progress(&ctx()?.db())?);
+        return Ok(());
+    }
     locate_bus_dir()?;
     let c = ctx()?;
     println!("AGENTS");
