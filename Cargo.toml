@@ -3,6 +3,12 @@ name = "agent-bus"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+description = "Claude Code leads, Codex CLI workers write the code: a tmux + git worktree coding team over MCP"
+repository = "https://github.com/dangtienhung/agent-bus"
+homepage = "https://github.com/dangtienhung/agent-bus"
+readme = "README.md"
+keywords = ["cli", "mcp", "codex", "claude", "tmux"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 anyhow = "1.0.105"
@@ -18,3 +24,8 @@ tokio-util = "0.7.20"
 [dev-dependencies]
 rmcp = { version = "3.12.1", features = ["client", "transport-child-process"] }
 tempfile = "3.27.0"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
