@@ -135,6 +135,7 @@ Run these from your project's git repository:
 |---|---|
 | `agent-bus up` | Open the tmux session, or reattach to an existing one |
 | `agent-bus status` | Show agents and tasks; use from another terminal |
+| `agent-bus status --reviews [N]` | Show the last N review decisions from `.agent-bus/logs/reviews.jsonl` |
 | `agent-bus status --line` | Print compact worker states and task numbers for the tmux status bar |
 | `agent-bus view [lead\|workers]` | Select and attach to a window; defaults to `workers` |
 | `agent-bus down` | Close the tmux session and keep worktrees |
@@ -147,13 +148,14 @@ Run these from your project's git repository:
 |---|---|---|
 | `--max-workers N` | `3` | Maximum number of workers |
 | `--max-rounds N` | `3` | Maximum review rounds for requested changes |
+| `--task-budget-min N` | `AGENT_BUS_TASK_BUDGET_MIN`, or `60` | Warn the lead once when a task has been open longer than N minutes; `0` disables |
 | `--session NAME` | `agents-<repo>` | tmux session name; characters outside letters, digits, `_` and `-` in the repo name become `_` |
 | `--no-attach` | Off | Start the session without attaching to it |
 | `--layout background\|split` | `AGENT_BUS_LAYOUT`, or `background` | Keep workers in a background window, or put their panes on the right of the lead |
 | `--safe` | Off, unless `AGENT_BUS_SAFE_MODE=1` | Keep Claude's permission prompts and the Codex sandbox; see [Permissions](#permissions) |
-| `--check CMD` | `AGENT_BUS_CHECK_CMD`, or none | Shell command that must pass before a task is merged |
+| `--check CMD` | `AGENT_BUS_CHECK_CMD`, or none | Self-check before `report_done` and required check before merging |
 
-The `--check` command runs with `bash -c` in the worker's worktree. A worktree is a fresh checkout: it has no `node_modules`, build output or other ignored files. Install what the check needs in the command itself, for example `--check "npm ci && npm test"`. When the check fails, `approve_task` commits nothing and gives the lead the end of the output (about 4,000 characters), which it sends back to the worker.
+The `--check` command runs with `bash -c` in the worker's worktree, before `report_done` and again at `approve_task`. A worktree is a fresh checkout: it has no `node_modules`, build output or other ignored files. Install what the check needs in the command itself, for example `--check "npm ci && npm test"`. A failing self-check refuses `report_done`, so the worker fixes it before review. Its timeout is the smaller of `AGENT_BUS_CHECK_TIMEOUT_SEC` and 270 seconds; a timeout allows reporting, and approval runs the check again. When the approval check fails, `approve_task` commits nothing and gives the lead the end of the output (about 4,000 characters), which it sends back to the worker.
 
 ## Examples
 
@@ -194,14 +196,14 @@ The lead sees the addition within about two minutes, when its current `wait_for_
                     (.agent-bus/bus.db, SQLite)
 ```
 
-1. **Request.** You type into the lead pane. Claude reads the code, splits the work into independent tasks and calls `delegate_task`.
+1. **Request.** You type into the lead pane. Claude reads the code, splits the work into independent tasks and calls `delegate_task` with an optional `acceptance` list. The lead prompt asks for 3–6 checkable items, including one thing that must NOT happen; workers see them numbered after the brief.
 2. **Delegate.** When no worker is free, agent-bus opens a new pane in the background `workers` window, running `codex` in `.agent-bus/worktrees/codex-N`, on branch `agent/codex-N`. The lead keeps its full-width window. Use `up --layout split` for worker panes on the right of the lead instead.
-3. **Work.** Codex calls `get_task`, does the work and calls `report_done`, or `report_blocked` to ask the lead a question. `amend_task` updates are typed into a busy worker's pane at once and taken into its running turn; the worker cannot report done before reading them.
-4. **Review.** The bus notifies Claude. Claude calls `get_task_diff`, reads files and runs tests in the worktree. It either calls `request_changes` (feedback is typed into the worker's pane, with 3 rounds max by default) or `approve_task`.
+3. **Work.** Codex calls `get_task`, runs tests once on the clean worktree, makes changes and calls `report_done` with required `verification`: commands run and their last output lines. The configured self-check must pass or time out before review. `report_blocked` asks the lead a question. `amend_task` updates are typed into a busy worker's pane at once and taken into its running turn; the worker cannot report done before reading them.
+4. **Review.** The bus notifies Claude. Claude calls `get_task_diff`, which repeats the acceptance criteria and warns `Overlap: <path> is also changed by task #N` when two open tasks change the same file. Claude checks each criterion against the diff and verification output, reads files and runs tests in the worktree. Non-trivial diffs get an independent read-only review. Claude either calls `request_changes` (3 rounds max by default) or `approve_task` with an optional `rationale` naming the criteria checked. Every decision is appended to `.agent-bus/logs/reviews.jsonl`; from review round 2, `request_changes` reminds the lead to add a one-line rule to AGENTS.md / CLAUDE.md when the problem is a pattern.
 5. **Check and merge.** `get_task_diff` checks whether the changes still merge cleanly after other tasks have merged. If they conflict, Claude calls `request_changes` with `update_base: true`: the bus moves the worker's changes onto the latest branch, and the worker resolves conflict markers before anything is committed. On approval, the project check runs if configured with `--check`; then the changes are committed on the worker branch and merged with `git merge --no-ff` into the branch you started on.
 6. **Report.** Claude sums up the result for you.
 
-Agents share structured tasks, feedback and messages through the MCP server backed by SQLite. One-line `[agent-bus] ...` notices typed into idle panes wake them up; task updates can also reach busy workers. See [docs/architecture.md](docs/architecture.md) for details.
+Agents share structured tasks, feedback and messages through the MCP server backed by SQLite. One-line `[agent-bus] ...` notices typed into idle panes wake them up; task updates can also reach busy workers. `wait_for_tasks` warns the lead once when a task exceeds `--task-budget-min`; the lead inspects it with `peek_worker`, then narrows it with `amend_task` or cancels it with `cancel_task`. See [docs/architecture.md](docs/architecture.md) for details.
 
 ## Performance
 
@@ -253,9 +255,10 @@ Environment variables read by `agent-bus up`:
 | `AGENT_BUS_CODEX_TRUST` | `1` | Mark worker worktrees as trusted so Codex does not prompt at startup |
 | `AGENT_BUS_CODEX_STEER` | `1` | Type task updates, cancellations and lead messages into a busy worker's pane at once (Codex injects them into the running turn). `0` holds them until the turn ends |
 | `AGENT_BUS_ENTER_DELAY_MS` | `700` | Pause before Enter when typing into a pane. Raise it if a TUI swallows the Enter |
-| `AGENT_BUS_CHECK_CMD` | (none) | Same as `up --check`: shell command that must pass before `approve_task` merges |
+| `AGENT_BUS_CHECK_CMD` | (none) | Same as `up --check`: self-check before `report_done` and required check before `approve_task` merges |
+| `AGENT_BUS_TASK_BUDGET_MIN` | `60` | Same as `up --task-budget-min N`: warn once per task after N minutes open; `0` disables |
 | `AGENT_BUS_STARTUP_STALL_SEC` | `90` | Warn once per launch when an assigned worker has not called `get_task`; `0` disables |
-| `AGENT_BUS_CHECK_TIMEOUT_SEC` | `600` | The check is killed (and the approval refused) after this many seconds |
+| `AGENT_BUS_CHECK_TIMEOUT_SEC` | `600` | Approval check timeout in seconds; `report_done` uses the smaller of this and 270 seconds and allows reporting on timeout |
 
 agent-bus **never edits your config files**. Everything is passed as launch flags:
 

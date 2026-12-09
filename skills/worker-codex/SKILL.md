@@ -49,9 +49,10 @@ Workers cannot see this conversation. Each `brief` covers:
 2. **Context**: files to read, existing patterns and helpers to reuse, the root cause for a bug.
 3. **Exact scope**: files to create or change, and what must not be touched.
 4. **Conventions**: naming, language of UI text and comments, error handling, from CLAUDE.md / AGENTS.md.
-5. **Acceptance criteria**: checkable bullets, including at least one about what must NOT happen.
+5. **Acceptance criteria**: pass `acceptance` with 3–6 checkable items, one criterion each, including at least
+   one about what must NOT happen. Workers see them numbered after the brief; `get_task_diff` repeats them.
 6. **How to test**: install command (e.g. `bun install --frozen-lockfile`), the test / typecheck / lint commands,
-   which test files to add or extend.
+   which test files to add or extend. Run tests once on the clean worktree before edits, then after changes.
 
 Keep titles short. Never put secrets (tokens, passwords, .env values) in a brief.
 
@@ -61,18 +62,26 @@ Keep titles short. Never put secrets (tokens, passwords, .env values) in a brief
 - A worker that asks a question (`blocked`): answer with `send_message` and its `task_id`.
 - The user adds something while a task runs: `amend_task` (the worker gets it mid-turn). Task already done:
   put it in `request_changes`. Scope changed: `cancel_task` and delegate again. Say which in one line.
-- A worker looks stuck: `peek_worker`.
+- A worker looks stuck or gets an over-budget notice (once per task): `peek_worker`, then narrow with
+  `amend_task` or use `cancel_task`.
 
 ## 5. Review every task
 
 - `get_task_diff` lists the changed files; request the patches you need with `files`. Read files and run tests,
   typecheck and lint **inside the task's worktree** (the path is in the result).
-- Check: acceptance criteria, correctness and edge cases, error handling, security, consistency with the codebase,
-  tests added, no stray files.
+- Check each `acceptance` item against the diff and required `verification` (commands run and last output lines).
+  Do not trust claims without output. `report_done` runs the configured project check first: failures refuse it;
+  timeouts do not block review, and the check runs again at approval.
+- Check correctness, edge cases, error handling, security, consistency, tests and stray files; inspect overlap warnings.
+- For a non-trivial diff (roughly >150 changed lines, or security/concurrency/data-migration code), get an independent
+  read-only review before approval (fresh subagent or `/code-review`). Give it the diff and acceptance criteria,
+  not your conclusion; verify every finding before acting on it.
 - Problems: `request_changes` with concrete, numbered feedback. Never fix the worker's files yourself.
 - "Merge check" reports a conflict: `request_changes` with `update_base: true`.
-- All good: `approve_task`. If a project check is configured and fails, send its output back with
-  `request_changes`.
+- All good: `approve_task` with a short `rationale` naming the criteria checked. Decisions are logged in
+  `.agent-bus/logs/reviews.jsonl`; inspect them with `agent-bus status --reviews [N]`.
+- If the approval check fails, send its output back with `request_changes`. When the same kind of problem needs
+  feedback twice, add a one-line rule to AGENTS.md / CLAUDE.md yourself (the exception to delegation above).
 
 ## 6. Report
 

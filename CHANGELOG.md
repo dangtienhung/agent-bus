@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `report_done` requires `verification` (commands run and last output lines) and runs the configured `--check` in the worker's worktree first. Failures refuse reporting; timeouts (min(check timeout, 270 s)) allow it, and `approve_task` runs the check again. Workers run tests once on the clean worktree before edits.
+- Optional `acceptance` criteria on `delegate_task`, numbered after the brief and repeated by `get_task_diff`, which also warns when two open tasks change the same file. Criteria include at least one thing that must NOT happen.
+- Optional `rationale` on `approve_task`; every approve / `request_changes` decision is appended to `.agent-bus/logs/reviews.jsonl` and shown by `agent-bus status --reviews [N]`. From round 2, review feedback reminds the lead to add a one-line rule to AGENTS.md / CLAUDE.md for recurring problems.
+- `agent-bus up --task-budget-min N` / `AGENT_BUS_TASK_BUDGET_MIN` (default 60, `0` disables): `wait_for_tasks` warns the lead once when a task has been open longer than its budget.
+- Lead prompt and bundled `worker-codex` skill require stated acceptance criteria, verification output, independent read-only review of non-trivial diffs, approval rationale and lessons from repeated feedback.
+
 ## [0.1.0] - 2026-12-09
 
 First release.
