@@ -171,6 +171,27 @@ The lead sees the addition within about two minutes, when its current `wait_for_
 
 Agents share structured tasks, feedback and messages through the MCP server backed by SQLite. One-line `[agent-bus] ...` notices typed into idle panes wake them up; task updates can also reach busy workers. See [docs/architecture.md](docs/architecture.md) for details.
 
+## Performance
+
+The Rust binary reduces startup time and memory use compared with the last Node.js/TypeScript build.
+
+| Metric | Node.js (TypeScript) | Rust | Change |
+|---|---|---|---|
+| CLI start (`agent-bus --version`) | 161 ms | 3.8 ms | −97.6% (~42× faster) |
+| `claude-busy` hook (runs on every prompt you send) | 166 ms | 5.1 ms | −96.9% (~32×) |
+| `claude-stop` hook (runs every time the lead stops) | 163 ms | 5.2 ms | −96.8% (~31×) |
+| MCP server cold start to `tools/list` reply | 176 ms | 5.6 ms | −96.8% (~31×) |
+| One MCP tool call (`list_status`) | 0.36 ms | 0.16 ms | −56% |
+| MCP server memory, idle (RSS) | 74.2 MiB | 5.8 MiB | −92.2% (~13× less) |
+| MCP server memory after 300 tool calls (RSS) | 79.7 MiB | 6.9 MiB | −91.4% |
+
+- Every agent runs its own `agent-bus mcp` process, so a lead and 3 workers use about 23 MiB for agent-bus instead of about 297 MiB.
+- Hooks fire on every prompt, every lead stop and every Codex turn; each now costs about 5 ms instead of about 165 ms.
+- Tool calls were already under a millisecond; overall agent speed remains set by the models.
+- A single 6.7 MB binary, with no Node.js runtime needed.
+
+*Measured on an Apple M1 Max (64 GB, macOS) with Node.js 25.6.1 against the last TypeScript build, both builds on the same copy of a real `bus.db`; medians of 40 runs per command (12 for MCP cold start, 300 for `list_status`); RSS from `ps`.*
+
 ## Permissions
 
 Agents run unattended, and an approval prompt in a pane nobody watches would stall the team. By default, **neither agent asks for permission**:
