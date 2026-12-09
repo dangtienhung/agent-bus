@@ -22,3 +22,7 @@ npm-package = "harness-agent-bus"
 publish-jobs = ["homebrew", "./publish-npm"]
 github-custom-job-permissions = { "publish-npm" = { contents = "read", "id-token" = "write" } }
 pr-run-mode = "plan"
+
+# dist 0.33.0 defaults aarch64-apple-darwin to macos-14, which GitHub no longer runs (jobs are cancelled at once)
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
