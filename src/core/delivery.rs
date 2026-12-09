@@ -22,6 +22,7 @@ fn describe(message: &Message) -> String {
         "task_blocked" => format!("{} is blocked on", message.from_agent),
         "worker_stalled" => format!("{} stopped without reporting", message.from_agent),
         "worker_not_started" => format!("{} has not started", message.from_agent),
+        "run_over_budget" => "the run is over its time budget".into(),
         "task_over_budget" => format!("{} is over the time budget for", message.from_agent),
         "worker_stopped" => format!("{} exited", message.from_agent),
         "task_assigned" => "new".into(),
@@ -125,6 +126,17 @@ mod tests {
         blocked.task_id = Some(8);
         assert_eq!(summarize(&[message("task_done"), blocked], true), "[agent-bus] codex-1 finished task #7; codex-2 is blocked on task #8. Call wait_for_tasks (it returns immediately) and/or read_inbox, then continue the review workflow.");
     }
+    #[test]
+    fn run_budget_notice_describes_the_run() {
+        let mut notice = message("run_over_budget");
+        notice.from_agent = BUS.into();
+        notice.task_id = None;
+        assert_eq!(describe(&notice), "the run is over its time budget");
+        assert!(
+            summarize(&[notice], true).starts_with("[agent-bus] the run is over its time budget.")
+        );
+    }
+
     #[test]
     fn startup_notice_describes_the_worker() {
         assert_eq!(

@@ -108,6 +108,16 @@ pub const DELEGATE_TASK_DESCRIPTION: &str =
     criteria and how to test.";
 
 #[derive(Deserialize, JsonSchema)]
+pub struct FinishRun {
+    pub status: String,
+    #[schemars(length(min = 10))]
+    pub summary: String,
+}
+
+pub const FINISH_RUN_DESCRIPTION: &str =
+    "End the unattended run: write .agent-bus/run/report.md and set the run status. succeeded is refused while tasks are open. In PR mode, succeeded pushes the run branch and opens one pull request.";
+
+#[derive(Deserialize, JsonSchema)]
 pub struct GetTask {}
 
 pub const GET_TASK_DESCRIPTION: &str =
