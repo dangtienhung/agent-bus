@@ -43,7 +43,11 @@ pub(super) fn turn_end(db: &Db, agent: &str, last: Option<&str>) -> anyhow::Resu
                     to: agent,
                     kind: "reminder",
                     task_id: Some(t.id),
-                    body: "You ended your turn without report_done / report_blocked.",
+                    body: if t.kind.as_deref() == Some("review") {
+                        "You ended your turn without report_review / report_blocked."
+                    } else {
+                        "You ended your turn without report_done / report_blocked."
+                    },
                 },
             )?;
         } else if t.stall_nudges == MAX_REMINDERS {
@@ -78,4 +82,48 @@ pub(super) fn turn_end(db: &Db, agent: &str, last: Option<&str>) -> anyhow::Resu
         }
     }
     Ok(notify_lead)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_reminder_names_report_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_db(dir.path()).unwrap();
+        db.execute(
+            "INSERT INTO agents(name, role) VALUES ('codex-1', 'worker')",
+            [],
+        )
+        .unwrap();
+        let id = db::create_task(
+            &db,
+            &db::NewTask {
+                title: "Review",
+                brief: "Read only",
+                acceptance: None,
+                worker: "codex-1",
+                base: "snapshot",
+            },
+        )
+        .unwrap();
+        db::update_task(
+            &db,
+            id,
+            &TaskUpdate {
+                kind: Some("review".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db::set_current_task(&db, "codex-1", Some(id)).unwrap();
+        assert!(!turn_end(&db, "codex-1", None).unwrap());
+        let messages = db::undelivered(&db, "codex-1").unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].body,
+            "You ended your turn without report_review / report_blocked."
+        );
+    }
 }

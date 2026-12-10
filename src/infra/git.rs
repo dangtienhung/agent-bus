@@ -205,6 +205,55 @@ pub fn reset_to(dir: &Path, commit: &str) -> anyhow::Result<()> {
     )?;
     Ok(())
 }
+pub fn checkout(dir: &Path, target: &str, detached: bool) -> anyhow::Result<()> {
+    let mut args = vec!["checkout"];
+    if detached {
+        args.push("--detach");
+    }
+    args.push(target);
+    must(
+        "git",
+        &args,
+        &RunOptions {
+            cwd: Some(dir),
+            ..Default::default()
+        },
+    )?;
+    Ok(())
+}
+
+pub fn discard_review_changes(dir: &Path, commit: &str) -> anyhow::Result<()> {
+    let opts = RunOptions {
+        cwd: Some(dir),
+        ..Default::default()
+    };
+    must("git", &["checkout", "--detach", "--force", commit], &opts)?;
+    must("git", &["clean", "-fd"], &opts)?;
+    Ok(())
+}
+
+pub fn review_commit(dir: &Path, tree: &str, parent: &str) -> anyhow::Result<String> {
+    let mut args = identity_args(dir);
+    args.extend([
+        "commit-tree",
+        tree,
+        "-p",
+        parent,
+        "-m",
+        "agent-bus review snapshot",
+    ]);
+    Ok(must(
+        "git",
+        &args,
+        &RunOptions {
+            cwd: Some(dir),
+            ..Default::default()
+        },
+    )?
+    .trim()
+    .to_owned())
+}
+
 pub fn discard_changes(dir: &Path, commit: &str) -> anyhow::Result<()> {
     let opts = RunOptions {
         cwd: Some(dir),

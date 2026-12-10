@@ -269,6 +269,33 @@
       "name": "request_changes"
     },
     {
+      "description": "Ask another worker to review a done implementation task's exact snapshot without editing it. Defaults to roles.reviewer, then the opposite agent kind. The lead still decides whether to approve or request changes.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "focus": {
+            "type": "string"
+          },
+          "task_id": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
+          },
+          "worker": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "name": "request_review"
+    },
+    {
       "description": "Relaunch a worker in the same pane when available, keeping its worktree, branch, changes and open task. Optional codex_args updates the session config for every later worker launch; an empty string clears extra arguments.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -437,6 +464,72 @@
         "type": "object"
       },
       "name": "report_done"
+    },
+    {
+      "description": "Report your current read-only review task with a verdict, verified findings, and test evidence. Refuses and discards any edits to the reviewed snapshot. Use report_done for implementation tasks.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "findings": {
+            "items": {
+              "properties": {
+                "file": {
+                  "type": "string"
+                },
+                "issue": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "line": {
+                  "maximum": 9007199254740991,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "scenario": {
+                  "type": "string"
+                },
+                "severity": {
+                  "enum": [
+                    "blocking",
+                    "should_fix",
+                    "nit"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "severity",
+                "issue"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "summary": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "verdict": {
+            "enum": [
+              "approve",
+              "request_changes"
+            ],
+            "type": "string"
+          },
+          "verification": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "verdict",
+          "summary",
+          "findings",
+          "verification"
+        ],
+        "type": "object"
+      },
+      "name": "report_review"
     },
     {
       "description": "Send a chat message to another agent ('lead' or a worker name such as codex-1).",
