@@ -185,7 +185,8 @@ Run these from your project's git repository:
 | `agent-bus status --line` | Print compact worker states and task numbers for the tmux status bar |
 | `agent-bus view [lead\|workers]` | Select and attach to a window; defaults to `workers` |
 | `agent-bus config check` | Validate the repository-root `agent-bus.toml` and print its configured values; no session or database changes |
-| `agent-bus down` | Close the tmux session and keep worktrees |
+| `agent-bus down` | Close the session; remove clean, merged worker worktrees without open tasks and print why others were kept |
+| `agent-bus down --keep-worktrees` | Close the session and keep all worker worktrees and build caches |
 | `agent-bus down --remove-worktrees` | Close the session and remove worker worktrees and merged branches |
 | `agent-bus --version` | Print the version |
 
@@ -258,7 +259,7 @@ tmux session agents-<repo>
 The lead pane is labelled `lead (<kind>)`, e.g. `lead (codex)` with `--lead codex`. With `--layout split`, worker panes sit on the right of the lead in one window instead.
 
 1. **Request.** You type into the lead pane. The lead reads the code, splits the work into independent tasks and calls `delegate_task` with an optional `acceptance` list. Items can be strings or objects `{text, cmd}`; the bus runs each `cmd` during reporting and approval. The lead prompt asks for 3–6 checkable items, including one thing that must NOT happen; workers see them numbered after the brief. For large or unfamiliar goals the lead can first delegate `role: "planner"`: the planner investigates read-only and returns an ordered plan through `report_done`, which the lead accepts with `approve_task` without merging anything. `role: "tester"` asks for independent automated tests: the tester changes tests only and reports production bugs instead of fixing them. See [Independent reviews](#independent-reviews) for both roles.
-2. **Delegate.** The worker kind is `agent` (`"codex"`, `"claude"`, `"gemini"` or a [generic agent](#generic-workers) name from `agent-bus.toml`) > the named `worker`'s kind > `roles.<role>` > `roles.implementer` > Codex. `delegate_task` reuses a free worker of that kind (no open task, clean worktree, branch merged) or opens a new pane in the background `workers` window. Names are `codex-N`, `claude-N`, `gemini-N` or `<name>-N`, with worktrees in `.agent-bus/worktrees/<name>` and branches `agent/<name>`. All kinds share `--max-workers`.
+2. **Delegate.** The worker kind is `agent` (`"codex"`, `"claude"`, `"gemini"` or a [generic agent](#generic-workers) name from `agent-bus.toml`) > the named `worker`'s kind > `roles.<role>` > `roles.implementer` > Codex. `delegate_task` reuses a free worker of that kind (no open task, clean worktree, branch merged) or opens a new pane in the background `workers` window. Names are `codex-N`, `claude-N`, `gemini-N` or `<name>-N`, with worktrees in `.agent-bus/worktrees/<name>` and branches `agent/<name>`. All kinds share `--max-workers`. After a merged approval (or an accepted plan), workers and idle reviewers are stopped and their clean, merged worktrees and branches are removed when they hold no open task. The next delegation reuses the lowest freed name of the same kind. `merge: false` keeps the worktree and branch. Set `session.keep_worktrees = true` or `AGENT_BUS_KEEP_WORKTREES=1` to keep workers and their build caches.
 3. **Work.** The worker calls `get_task`, runs tests once on the clean worktree, makes changes and calls `report_done` with required `verification`: commands run and their last output lines. `report_done.outcome` is `completed` (default), `partial` (with `remaining`: what is left and why) or `no_change`. `report_blocked` asks the lead for a decision, with `reason` `question` (default), `environment` or `scope`. The lead sees these stop reasons in its messages, `get_task_diff` and `list_status`. The configured self-check and acceptance commands must pass or time out before review. `amend_task` updates reach busy Codex workers mid-turn. Busy Claude, Gemini and generic workers are never steered; queued notices are delivered when their turn ends. A worker cannot report done before reading task updates.
 4. **Wait.** The lead calls `wait_for_tasks`. It returns when a task is done or blocked, a worker sends a message or stops, nothing is left in flight, or after about 110 seconds, so that what you type reaches the lead. A worker that ends a turn without reporting gets two reminders, then the lead gets `worker_stalled`. A busy worker whose pane has not changed for `AGENT_BUS_WORKER_SILENT_SEC` produces `worker_silent`, and an assigned worker that never calls `get_task` produces `worker_not_started`. The lead inspects a worker with `peek_worker` and relaunches it with `restart_worker`, which keeps its worktree, branch, task and uncommitted changes, in the same pane when it still exists.
 5. **Review.** The lead calls `get_task_diff`, which repeats the acceptance criteria and the stop reason, and warns `Overlap with task #N (<worker>): <files>` when two open tasks change the same file. The lead checks each criterion against the diff and verification output, reads files and runs tests in the worktree. For a non-trivial diff it calls `request_review` for an [independent read-only review](#independent-reviews) by another worker. It then calls `request_changes` (3 rounds max by default) or `approve_task` with an optional `rationale` naming the criteria checked. Every decision is appended to `.agent-bus/logs/reviews.jsonl`; from review round 2, `request_changes` reminds the lead to add a one-line rule to AGENTS.md / CLAUDE.md when the problem is a pattern.
@@ -308,6 +309,7 @@ Environment variables read by `agent-bus up` and `agent-bus run` (run budget app
 
 | Variable | Default | Notes |
 |---|---|---|
+| `AGENT_BUS_KEEP_WORKTREES` | `0` | `1` keeps worker worktrees and build caches after approval and shutdown |
 | `AGENT_BUS_SAFE_MODE` | `0` | `1` is the same as `up --safe` (see [Permissions](#permissions)) |
 | `AGENT_BUS_MAX_WORKERS` / `AGENT_BUS_MAX_ROUNDS` | `3` / `3` | Same as `--max-workers` / `--max-rounds`; positive integers |
 | `AGENT_BUS_LEAD` | `claude` | Same as `--lead claude\|codex\|gemini`: the CLI that runs the lead |
@@ -349,6 +351,7 @@ The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in
 | `session.run_budget_min` | `run --run-budget-min` | `AGENT_BUS_RUN_BUDGET_MIN` | `240`, applies to new runs |
 | `session.lead` | `--lead` | `AGENT_BUS_LEAD` | `claude`; one of `claude`, `codex`, `gemini` |
 | `session.layout` | `--layout` | `AGENT_BUS_LAYOUT` | `background` |
+| `session.keep_worktrees` | — | `AGENT_BUS_KEEP_WORKTREES` | `false` |
 | `session.safe` | `--safe` | `AGENT_BUS_SAFE_MODE` | `false` |
 | `agents.codex.bin` | — | `AGENT_BUS_CODEX_BIN` | `codex` |
 | `agents.codex.args` | — | `AGENT_BUS_CODEX_ARGS` | Permission flags described above |
@@ -360,6 +363,8 @@ The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in
 | `roles.implementer` | — | — | `codex`; sets `delegate_task`'s default worker kind when `agent` and `worker` are omitted |
 | `roles.planner` / `roles.tester` | — | — | Unset; falls back to `roles.implementer`, then Codex |
 | `roles.reviewer` | — | — | Unset; default kind for `request_review` when `agent` and `worker` are omitted; falls back to Claude for Codex, Gemini and generic implementations or Codex for Claude implementations |
+
+`session.keep_worktrees` defaults to `false`. A set `AGENT_BUS_KEEP_WORKTREES` overrides the file: only `1` enables it. `down --remove-worktrees` overrides this setting; `down --keep-worktrees` keeps all worktrees.
 
 `--safe` always enables safe mode. Otherwise, a set `AGENT_BUS_SAFE_MODE` enables it only when its value is `1`; `0` or an empty value overrides `safe = true` in the file. Explicit Codex, Claude or Gemini worker arguments replace their defaults, including permission flags. The example file leaves argument overrides commented out; safe mode warns on stderr if resolved worker arguments still contain bypass flags. `agents.<kind>.args` never apply to the lead, and the file has no lead arguments; use `AGENT_BUS_LEAD_ARGS`.
 
@@ -429,7 +434,7 @@ An `acceptance` list can mix plain text and commands:
 
 Commands run sequentially with `bash -c` in the worker's worktree at `report_done` and again at `approve_task`, even without a project check. Each acceptance run has one total timeout of min(`AGENT_BUS_CHECK_TIMEOUT_SEC`, 270 seconds), separate from the project check. A failed command refuses reporting or approval; a timeout allows reporting but refuses approval. Successful runs report counts such as `Acceptance commands: 1/1 passed.` Set `approve_task`'s `skip_check` only for failures unrelated to the task: it skips both the project check and acceptance commands. Text-only criteria remain for the lead to review; `cmd` is optional on objects.
 
-`restart_worker` relaunches a stopped or stuck worker in its existing pane (or replaces a missing pane), keeping its kind, task, branch, worktree and uncommitted changes. Optional `codex_args` updates the session arguments for later Codex launches; `""` clears them. Automatic delegation also revives stopped workers of the requested kind with no open task, a clean worktree and a branch merged into `HEAD`.
+`restart_worker` relaunches a stopped or stuck worker in its existing pane (or replaces a missing pane), keeping its kind, task, branch, worktree and uncommitted changes. Optional `codex_args` updates the session arguments for later Codex launches; `""` clears them. Automatic delegation also revives stopped workers of the requested kind with no open task and either a clean, merged worktree or a removed worktree and branch. Removed worktrees and branches are recreated from `HEAD` under the same name.
 
 ## Limitations
 

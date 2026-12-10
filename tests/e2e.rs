@@ -883,12 +883,33 @@ async fn scenario(h: &Harness) {
             .replace('\n', "\n  ")
     );
 
-    step("Task #2: codex-1 is reused (its worktree moves to the new HEAD)");
+    has!(out, "Task #1 → merged.");
+    has!(
+        out,
+        "Removed worker codex-1's worktree and branch agent/codex-1."
+    );
+    assert!(!wt.exists(), "merged worker's worktree was removed");
+    assert!(
+        h.capture(&worker_pane).is_none(),
+        "merged worker's pane was closed"
+    );
+    assert!(!h
+        .command("git", &h.repo)
+        .args(["show-ref", "--verify", "refs/heads/agent/codex-1"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    step("Task #2: codex-1 is recreated from the new HEAD under the same name");
     h.notify("waiting");
     out = call!(lead, "delegate_task", {"title": "Add mul", "brief": "Add a mul(a, b) function to app.js, exported like the others."});
     has!(out, "Task #2 assigned to codex-1");
-    h.pane_has(&worker_pane, "new task #2", "worker gets task #2")
+    has!(out, "(restarted worker)");
+    let worker_pane = h.agent("codex-1", "pane_id").unwrap();
+    h.pane_has(&worker_pane, "CODEX started", "worker restarts for task #2")
         .await;
+    assert_eq!(h.agent("codex-2", "worktree"), None);
     has!(read(wt.join("app.js")), "a - b");
     println!("  codex-1 got task #2 and its worktree has the merged code ✓");
 
@@ -1418,10 +1439,12 @@ async fn scenario(h: &Harness) {
     has!(out, "Task #4 cancelled");
     fs::write(wt.join("dirty.txt"), "do not discard\n").unwrap();
     out = call!(lead, "delegate_task", {"title": "Avoid dirty worker", "brief": "Use a different worker because the stopped worktree has uncommitted changes."});
-    has!(out, "Task #6 assigned to codex-3 (new worker)");
+    has!(out, "Task #6 assigned to codex-2 (restarted worker)");
     assert_eq!(read(wt.join("dirty.txt")), "do not discard\n");
-    out = call!(lead, "stop_worker", {"worker": "codex-3", "remove_worktree": true});
-    has!(out, "Stopped codex-3");
+    out = call!(lead, "stop_worker", {"worker": "codex-2", "remove_worktree": true});
+    has!(out, "Stopped codex-2");
+    out = call_err!(lead, "restart_worker", {"worker": "codex-2"});
+    has!(out, "worktree is missing");
     fs::remove_file(wt.join("dirty.txt")).unwrap();
     h.sh(
         "git",
@@ -1429,17 +1452,15 @@ async fn scenario(h: &Harness) {
         &wt,
     );
     out = call!(lead, "delegate_task", {"title": "Avoid unmerged worker", "brief": "Use a different worker because the stopped worker has an unmerged commit."});
-    has!(out, "Task #7 assigned to codex-4 (new worker)");
+    has!(out, "Task #7 assigned to codex-2 (restarted worker)");
     out = call_err!(lead, "restart_worker", {"worker": "lead"});
     has!(out, "No worker named 'lead'");
     out = call_err!(lead, "restart_worker", {"worker": "missing"});
     has!(out, "No worker named 'missing'");
-    out = call_err!(lead, "restart_worker", {"worker": "codex-2"});
-    has!(out, "worktree is missing");
 
     step("approve_task merges work that the worker committed itself");
-    let committed_wt = PathBuf::from(h.agent("codex-4", "worktree").unwrap());
-    let mut committer = h.client("codex-4").await;
+    let committed_wt = PathBuf::from(h.agent("codex-2", "worktree").unwrap());
+    let mut committer = h.client("codex-2").await;
     call!(committer, "get_task");
     fs::write(
         committed_wt.join("committed.js"),
@@ -1453,7 +1474,18 @@ async fn scenario(h: &Harness) {
         &committed_wt,
     );
     call!(committer, "report_done", {"task_id": 7, "summary": "Added committed.js and committed it.", "verification": "git status --porcelain\n(no output)"});
+    state
+        .execute(
+            "UPDATE meta SET value = 'true' WHERE key = 'keep_worktrees'",
+            [],
+        )
+        .unwrap();
     out = call!(lead, "approve_task", {"task_id": 7});
+    assert!(
+        committed_wt.exists(),
+        "keep_worktrees preserves merged workers"
+    );
+    lacks!(out, "Removed worker");
     println!("  {out}");
     has!(out, "Nothing to commit.");
     has!(out, "Merged into main.");
@@ -1463,21 +1495,21 @@ async fn scenario(h: &Harness) {
         "the worker's own commit reached main"
     );
     assert_eq!(
-        h.git(&["rev-list", "--count", "main..agent/codex-4"])
+        h.git(&["rev-list", "--count", "main..agent/codex-2"])
             .trim(),
         "0"
     );
 
     step("A busy worker whose pane stops changing is reported and gets its waiting notice");
-    let silent_pane = h.agent("codex-4", "pane_id").unwrap();
+    let silent_pane = h.agent("codex-2", "pane_id").unwrap();
     let merged_only = json!([
         "Must not remove left.txt",
         {"text": "left.txt and right.txt never exist together", "cmd": "! { test -e left.txt && test -e right.txt; }"}
     ]);
-    out = call!(lead, "delegate_task", {"title": "Add right", "brief": "Add right.txt beside the other files.", "worker": "codex-4", "acceptance": merged_only});
-    has!(out, "Task #8 assigned to codex-4");
-    // codex-4 never ended its last turn, so the bus still sees it as busy and holds the notice.
-    assert_eq!(h.agent("codex-4", "status").as_deref(), Some("busy"));
+    out = call!(lead, "delegate_task", {"title": "Add right", "brief": "Add right.txt beside the other files.", "worker": "codex-2", "acceptance": merged_only});
+    has!(out, "Task #8 assigned to codex-2");
+    // codex-2 never ended its last turn, so the bus still sees it as busy and holds the notice.
+    assert_eq!(h.agent("codex-2", "status").as_deref(), Some("busy"));
     assert!(!h.capture(&silent_pane).unwrap().contains("new task #8"));
     state
         .execute(
@@ -1492,7 +1524,7 @@ async fn scenario(h: &Harness) {
             break;
         }
     }
-    has!(out, "codex-4 has been busy on task #8");
+    has!(out, "codex-2 has been busy on task #8");
     has!(out, "without any change in its pane");
     has!(out, "CODEX");
     h.pane_has(&silent_pane, "new task #8", "silent worker gets its notice")
@@ -1550,6 +1582,12 @@ async fn scenario(h: &Harness) {
     out = call!(lead, "get_task_diff", {"task_id": 8});
     has!(out, "Merge check: main has not moved");
     has!(out, "Comparing: task base");
+    state
+        .execute(
+            "UPDATE meta SET value = 'false' WHERE key = 'keep_worktrees'",
+            [],
+        )
+        .unwrap();
     out = call!(lead, "approve_task", {"task_id": 8, "skip_check": true});
     has!(out, "Merged into main.");
     assert!(h.repo.join("right.txt").exists());
@@ -1560,6 +1598,13 @@ async fn scenario(h: &Harness) {
     step("agent-bus down --remove-worktrees");
     lead.close().await.unwrap();
     worker.close().await.unwrap();
+    let safe_down = h.cli(&["down"]);
+    assert!(safe_down.status.success(), "{}", stderr(&safe_down));
+    has!(
+        stdout(&safe_down),
+        "Kept worker codex-1's worktree: its branch has unmerged commits."
+    );
+    assert!(wt.exists(), "default down preserves unmerged work");
     let down = h.cli(&["down", "--remove-worktrees"]);
     println!("{} {}", stdout(&down).trim(), stderr(&down).trim());
     assert!(!h
@@ -1593,8 +1638,8 @@ async fn scenario(h: &Harness) {
     .await;
     let mut lead = h.client("lead").await;
     let out = call!(lead, "delegate_task", {"title": "Split compatibility", "brief": "Check worker layout."});
-    has!(out, "assigned to codex-5");
-    let split_pane = h.agent("codex-5", "pane_id").unwrap();
+    has!(out, "assigned to codex-2");
+    let split_pane = h.agent("codex-2", "pane_id").unwrap();
     assert_eq!(
         h.tmux(&["list-windows", "-t", SESSION, "-F", "#{window_name}"])
             .trim(),
@@ -1610,8 +1655,8 @@ async fn scenario(h: &Harness) {
     let db = Connection::open(h.repo.join(".agent-bus/bus.db")).unwrap();
     db.execute("DELETE FROM meta WHERE key = 'layout'", [])
         .unwrap();
-    call!(lead, "restart_worker", {"worker": "codex-5"});
-    assert_ne!(h.agent("codex-5", "pane_id").unwrap(), split_pane);
+    call!(lead, "restart_worker", {"worker": "codex-2"});
+    assert_ne!(h.agent("codex-2", "pane_id").unwrap(), split_pane);
     assert_eq!(
         h.tmux(&["list-panes", "-t", "=abtest:=lead", "-F", "#{pane_id}"])
             .lines()
@@ -1622,7 +1667,46 @@ async fn scenario(h: &Harness) {
     assert!(!missing.status.success());
     has!(stderr(&missing), "Window 'workers' does not exist");
     lead.close().await.unwrap();
-    assert!(h.cli(&["down", "--remove-worktrees"]).status.success());
+    let kept = h.cli(&["down", "--keep-worktrees"]);
+    assert!(kept.status.success());
+    has!(stdout(&kept), "Worktrees are kept in .agent-bus/worktrees.");
+    let split_dir = PathBuf::from(h.agent("codex-2", "worktree").unwrap());
+    assert!(split_dir.exists());
+    let kept = h.cli(&["down"]);
+    assert!(kept.status.success());
+    has!(
+        stdout(&kept),
+        "Kept worker codex-2's worktree: it holds an open task."
+    );
+    assert!(split_dir.exists());
+    // A failed worker cleanup must not skip later workers or leave the session running.
+    h.tmux(&["new-session", "-d", "-s", SESSION]);
+    db.execute(
+        "UPDATE agents SET worktree = ? WHERE name = 'codex-1'",
+        [h.repo.to_str().unwrap()],
+    )
+    .unwrap();
+    let down = h.cli(&["down", "--remove-worktrees"]);
+    assert!(down.status.success(), "{}", stderr(&down));
+    has!(stdout(&down), "Could not remove worker codex-1's worktree:");
+    has!(stdout(&down), "Stopped codex-2.");
+    assert!(!split_dir.exists(), "later workers are still removed");
+    assert!(
+        h.repo.join(".git").is_dir(),
+        "the main worktree is preserved"
+    );
+    assert!(!h
+        .command("tmux", &h.repo)
+        .args(["has-session", "-t", &format!("={SESSION}")])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    db.execute(
+        "UPDATE agents SET worktree = ? WHERE name = 'codex-1'",
+        [wt.to_str().unwrap()],
+    )
+    .unwrap();
     let missing = h.cli(&["view", "lead"]);
     assert!(!missing.status.success());
     has!(stderr(&missing), "is not running");
@@ -2057,7 +2141,6 @@ async fn review_scenario(h: &Harness) {
     out = call_err!(lead, "delegate_task", {"role":"planner","title":"No commands","brief":"A read-only planner must not get executable acceptance commands.","acceptance":[{"text":"No writes","cmd":"touch forbidden"}]});
     has!(out, "text criteria only");
     let main_before_plan = h.git(&["rev-parse", "HEAD"]);
-    let planner_branch_before = h.git(&["rev-parse", "agent/codex-2"]);
     call!(lead, "delegate_task", {"role":"planner","worker":"codex-2","title":"Plan subtraction tests","brief":"Investigate subtraction and propose an ordered test and implementation plan.","acceptance":["Must not change files"]});
     let plan_id: i64 = h.agent("codex-2", "current_task").unwrap().parse().unwrap();
     assert_eq!(
@@ -2122,19 +2205,11 @@ async fn review_scenario(h: &Harness) {
     assert_eq!(h.task_status(plan_id), "approved");
     assert_eq!(h.agent("codex-2", "current_task"), None);
     assert_eq!(h.git(&["rev-parse", "HEAD"]), main_before_plan);
-    assert_eq!(
-        h.git(&["rev-parse", "agent/codex-2"]),
-        planner_branch_before
+    has!(
+        out,
+        "Removed worker codex-2's worktree and branch agent/codex-2."
     );
-    assert_eq!(
-        h.sh("git", &["branch", "--show-current"], &codex_dir)
-            .trim(),
-        "agent/codex-2"
-    );
-    assert!(h
-        .sh("git", &["status", "--porcelain"], &codex_dir)
-        .trim()
-        .is_empty());
+    assert!(!codex_dir.exists(), "accepted planner was cleaned up");
     let decision = read(h.repo.join(".agent-bus/logs/reviews.jsonl"))
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -2142,7 +2217,6 @@ async fn review_scenario(h: &Harness) {
         .unwrap();
     assert_eq!(decision["merged"], false);
     assert_eq!(decision["check"], "none");
-    fs::remove_file(codex_dir.join("CHECK_FAIL")).unwrap();
 
     let production_before = read(h.repo.join("app.js"));
     call!(lead, "delegate_task", {"role":"tester","worker":"codex-2","title":"Independent subtraction tests","brief":"Write an automated test of positive-input subtraction without changing production code.","acceptance":[{"text":"Independent subtraction test passes","cmd":"node role.test.mjs"}]});
@@ -2190,7 +2264,10 @@ async fn review_scenario(h: &Harness) {
         )
         .unwrap());
     has!(out, "(empty patch)");
-    call!(lead, "approve_task", {"task_id":unchanged_id});
+    out = call!(lead, "approve_task", {"task_id":unchanged_id,"merge":false});
+    assert_eq!(h.task_status(unchanged_id), "approved");
+    lacks!(out, "Removed worker");
+    assert!(codex_dir.exists(), "merge=false preserves the worktree");
 
     for action in ["cancel_task", "stop_worker"] {
         call!(lead, "delegate_task", {"role":"planner","worker":"codex-2","title":"Cancelled planning","brief":"Inspect the code without making changes, then wait for cancellation."});
@@ -2226,9 +2303,58 @@ async fn review_scenario(h: &Harness) {
             .trim()
             .is_empty());
     }
+    step("Merged approval cleans the implementer and its idle reviewer");
+    call!(lead, "request_review", {"task_id":1,"agent":"claude"});
+    call!(reviewer, "get_task");
+    call!(reviewer, "report_review", {"verdict":"approve","summary":"Final snapshot checked.","findings":[],"verification":"Inspected git diff HEAD^."});
+    out = call!(lead, "approve_task", {"task_id":1});
+    has!(out, "Task #1 → merged.");
+    has!(
+        out,
+        "Removed worker codex-1's worktree and branch agent/codex-1."
+    );
+    has!(
+        out,
+        "Removed worker claude-1's worktree and branch agent/claude-1."
+    );
+    assert!(!implementation.exists());
+    assert!(!reviewer_dir.exists());
+    // codex-2's latest task was planning, so it is not a reviewer cleanup candidate.
+    assert!(codex_dir.exists());
     same_kind.close().await.unwrap();
     reviewer.close().await.unwrap();
     worker.close().await.unwrap();
     lead.close().await.unwrap();
-    assert!(h.cli(&["down", "--remove-worktrees"]).status.success());
+    write_db
+        .execute(
+            "UPDATE meta SET value = 'true' WHERE key = 'keep_worktrees'",
+            [],
+        )
+        .unwrap();
+    let kept = h.cli(&["down"]);
+    assert!(kept.status.success());
+    has!(stdout(&kept), "Worktrees are kept in .agent-bus/worktrees.");
+    assert!(codex_dir.exists(), "session opt-out applies to down");
+    write_db
+        .execute(
+            "UPDATE meta SET value = 'false' WHERE key = 'keep_worktrees'",
+            [],
+        )
+        .unwrap();
+    fs::write(codex_dir.join("keep-dirty"), "preserve uncommitted work").unwrap();
+    let kept = h.cli(&["down"]);
+    assert!(kept.status.success());
+    has!(
+        stdout(&kept),
+        "Kept worker codex-2's worktree: its worktree has uncommitted changes."
+    );
+    assert!(codex_dir.join("keep-dirty").exists());
+    fs::remove_file(codex_dir.join("keep-dirty")).unwrap();
+    let cleaned = h.cli(&["down"]);
+    assert!(cleaned.status.success());
+    has!(
+        stdout(&cleaned),
+        "Removed worker codex-2's worktree and branch agent/codex-2."
+    );
+    assert!(!codex_dir.exists());
 }

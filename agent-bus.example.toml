@@ -9,6 +9,7 @@ task_budget_min = 60     # u64 minutes; 0 disables
 run_budget_min = 240     # u64 minutes; 0 disables
 layout = "background"   # background | split
 safe = false            # true enables permission prompts and worker sandboxing
+# keep_worktrees = true # Keep worker build caches after approval and shutdown
 # lead = "claude"       # claude | codex | gemini: the CLI that runs the lead
 
 [roles]

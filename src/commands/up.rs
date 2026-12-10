@@ -36,6 +36,7 @@ struct SessionSettings {
     check_cmd: String,
     task_budget_min: i64,
     safe: bool,
+    keep_worktrees: bool,
     codex_bin: String,
     claude_bin: String,
     gemini_bin: String,
@@ -116,6 +117,12 @@ fn session_settings(
             }
         },
         safe,
+        keep_worktrees: config::resolve(
+            None,
+            env("AGENT_BUS_KEEP_WORKTREES").map(|raw| raw == "1"),
+            file.session.keep_worktrees,
+            false,
+        ),
         codex_bin: config::resolve(
             None,
             env("AGENT_BUS_CODEX_BIN"),
@@ -174,10 +181,11 @@ fn session_settings(
 }
 
 impl SessionSettings {
-    fn meta_pairs(&self) -> [(&'static str, String); 18] {
+    fn meta_pairs(&self) -> [(&'static str, String); 19] {
         [
             ("lead_kind", self.lead_kind.clone()),
             ("layout", self.layout.clone()),
+            ("keep_worktrees", self.keep_worktrees.to_string()),
             ("max_workers", self.max_workers.to_string()),
             ("max_rounds", self.max_rounds.to_string()),
             ("check_cmd", self.check_cmd.clone()),
@@ -1365,6 +1373,7 @@ exec "${{SHELL:-bash}}"
             check_cmd: "".into(),
             task_budget_min: 60,
             safe: false,
+            keep_worktrees: false,
             codex_bin: "codex".into(),
             claude_bin: "claude".into(),
             gemini_bin: "gemini".into(),
@@ -1478,6 +1487,35 @@ reviewer = "codex"
     }
 
     #[test]
+    fn keep_worktrees_defaults_and_env_overrides_file() {
+        for (file_value, env_value, expected) in [
+            (None, None, false),
+            (Some(true), None, true),
+            (Some(false), Some("1"), true),
+            (Some(true), Some("0"), false),
+            (Some(true), Some(""), false),
+        ] {
+            let mut file = ProjectConfig::default();
+            file.session.keep_worktrees = file_value;
+            let settings = session_settings(
+                &[],
+                &|key| {
+                    (key == "AGENT_BUS_KEEP_WORKTREES")
+                        .then_some(env_value)
+                        .flatten()
+                        .map(str::to_owned)
+                },
+                Some(&file),
+            )
+            .unwrap();
+            assert_eq!(settings.keep_worktrees, expected);
+            assert!(settings
+                .meta_pairs()
+                .contains(&("keep_worktrees", expected.to_string())));
+        }
+    }
+
+    #[test]
     fn safe_modes_respect_explicit_false_and_choose_default_worker_args() {
         let mut file = ProjectConfig::default();
         for (file_safe, env_safe, cli_safe, expected) in [
@@ -1530,7 +1568,7 @@ reviewer = "codex"
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(dir.path()).unwrap();
         let file: ProjectConfig = toml::from_str(
-            "[roles]\nimplementer='claude'\nreviewer='codex'\nplanner='gemini'\ntester='claude'\n[agents.claude]\nargs=''\n[agents.gemini]\nbin='custom-gemini'\nargs=''\n[agents.opencode]\nadapter='generic'\ncommand=['fake','{prompt}']\n",
+            "[session]\nkeep_worktrees=true\n[roles]\nimplementer='claude'\nreviewer='codex'\nplanner='gemini'\ntester='claude'\n[agents.claude]\nargs=''\n[agents.gemini]\nbin='custom-gemini'\nargs=''\n[agents.opencode]\nadapter='generic'\ncommand=['fake','{prompt}']\n",
         )
         .unwrap();
         for (key, value) in session_settings(&[], &|_| None, Some(&file))
@@ -1560,6 +1598,7 @@ reviewer = "codex"
         }
         for (key, value) in [
             ("generic_agents", "{}"),
+            ("keep_worktrees", "false"),
             ("role_implementer", "codex"),
             ("role_reviewer", ""),
             ("role_planner", ""),
