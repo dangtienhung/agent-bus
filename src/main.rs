@@ -62,7 +62,7 @@ Environment (read by `up` and `run`):
   AGENT_BUS_RUN_BUDGET_MIN   default: {DEFAULT_RUN_BUDGET_MIN}, run budget in minutes; same as --run-budget-min; 0 disables
   AGENT_BUS_CHECK_TIMEOUT_SEC  default: {DEFAULT_CHECK_TIMEOUT_SEC}, the check command is killed after this
 
-Internal commands: mcp, hook <codex-notify|claude-stop|claude-busy|claude-worker-stop|claude-worker-busy|gemini-worker-stop|gemini-worker-busy>, register-lead, mark-stopped <name>"#,
+Internal commands: mcp, hook <codex-notify|claude-stop|claude-busy|claude-worker-stop|claude-worker-busy|gemini-worker-stop|gemini-worker-busy|worker-stop|worker-busy>, register-lead, mark-stopped <name>"#,
         version = env!("CARGO_PKG_VERSION")
     )
 }
@@ -205,6 +205,7 @@ mod tests {
             "claude-busy",
             "gemini-worker-stop",
             "gemini-worker-busy",
+            "|worker-stop|worker-busy>",
             "register-lead",
             "mark-stopped",
             "--version",

@@ -9,6 +9,7 @@ use crate::hooks::{
     claude::{claude_busy, claude_stop, claude_worker_busy, claude_worker_stop},
     codex::codex_notify,
     gemini::{gemini_worker_busy, gemini_worker_stop},
+    generic::{hook_agent, worker_busy, worker_stop},
 };
 use rusqlite::params;
 
@@ -43,6 +44,14 @@ pub async fn hook(args: &[String]) -> anyhow::Result<()> {
                 gemini_worker_stop(&agent).await
             } else {
                 gemini_worker_busy(&agent)
+            }
+        }
+        Some("worker-stop" | "worker-busy") => {
+            let agent = hook_agent(opt(args, "--agent", None), std::env::var("AGENT_NAME").ok())?;
+            if args[0] == "worker-stop" {
+                worker_stop(&agent, opt(args, "--output-field", None).as_deref()).await
+            } else {
+                worker_busy(&agent)
             }
         }
         Some("claude-stop") => claude_stop(),
