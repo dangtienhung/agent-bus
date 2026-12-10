@@ -86,7 +86,7 @@ pub const CANCEL_TASK_DESCRIPTION: &str =
 pub struct DelegateTask {
     #[serde(default)]
     #[schemars(
-        description = "Worker agent for this task: codex (default) or claude. Reuses an idle worker of that kind or starts a new one.",
+        description = "Worker agent for this task: codex or claude. Defaults to the session's implementer role (codex unless agent-bus.toml sets roles.implementer). Reuses an idle worker of that kind or starts a new one.",
         with = "String"
     )]
     pub agent: Option<String>,
@@ -109,7 +109,7 @@ pub struct DelegateTask {
 }
 
 pub const DELEGATE_TASK_DESCRIPTION: &str =
-    "Assign a self-contained task to a Codex worker. Omit `worker` to reuse an \
+    "Assign a self-contained task to a worker. Omit `worker` to reuse an \
     idle worker, revive a stopped clean worker or spawn a new one (new tmux pane + git worktree). The worker \
     cannot see your conversation: include goal, files, constraints, acceptance \
     criteria and how to test.";

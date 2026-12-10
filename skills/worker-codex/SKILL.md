@@ -4,13 +4,13 @@ description: Hand coding work to Codex workers through agent-bus instead of writ
 argument-hint: "[what to build or fix]"
 ---
 
-# worker-codex: you lead, Codex writes the code
+# worker-codex: you lead, workers write the code
 
 The user's request: $ARGUMENTS
 (If that is empty, the request is the user's latest message.)
 
 In this mode **you do not edit code files**. You read, search, run commands and investigate; every change to the
-project's files goes to a Codex worker with `delegate_task`, and you review and merge what comes back.
+project's files goes to a Codex CLI or Claude Code worker with `delegate_task`, and you review and merge what comes back.
 
 ## 0. Check that agent-bus is running
 
@@ -50,7 +50,9 @@ Workers cannot see this conversation. Each `brief` covers:
 3. **Exact scope**: files to create or change, and what must not be touched.
 4. **Conventions**: naming, language of UI text and comments, error handling, from CLAUDE.md / AGENTS.md.
 5. **Acceptance criteria**: pass `acceptance` with 3–6 checkable items, one criterion each, including at least
-   one about what must NOT happen. Workers see them numbered after the brief; `get_task_diff` repeats them.
+   one plain string about what must NOT happen. Workers see them numbered after the brief; `get_task_diff` repeats them.
+   Prefer items with `cmd` whenever a shell command can verify them, e.g. `{"text":"unit tests pass","cmd":"cargo test config"}`.
+   The bus runs them in the worker's worktree at `report_done` and `approve_task`; failures refuse completion/approval.
 6. **How to test**: install command (e.g. `bun install --frozen-lockfile`), the test / typecheck / lint commands,
    which test files to add or extend. Run tests once on the clean worktree before edits, then after changes.
 
@@ -59,6 +61,8 @@ Keep titles short. Never put secrets (tokens, passwords, .env values) in a brief
 ## 4. Delegate and wait
 
 - Call `delegate_task` once per task, then `wait_for_tasks` (call it again after a timeout).
+- Pass `agent: "claude"` when different strengths or an independent second implementation fit better;
+  otherwise omit `agent` to use the session's implementer default.
 - A worker that asks a question (`blocked`): answer with `send_message` and its `task_id`.
 - The user adds something while a task runs: `amend_task` (the worker gets it mid-turn). Task already done:
   put it in `request_changes`. Scope changed: `cancel_task` and delegate again. Say which in one line.

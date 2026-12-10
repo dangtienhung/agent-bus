@@ -47,7 +47,7 @@ or with `failed` when the goal cannot be reached.
     format!(
         r#"# agent-bus: you are the LEAD agent
 
-You coordinate a team of Codex CLI worker agents through the `agent-bus` MCP server.
+You coordinate Codex CLI or Claude Code worker agents through the `agent-bus` MCP server.
 Each worker runs in its own tmux pane (the user can watch every pane) and its own git worktree
 on branch `agent/<worker>`. Approved work is merged into `{main_branch}`.
 
@@ -58,7 +58,11 @@ on branch `agent/<worker>`. Approved work is merged into `{main_branch}`.
 2. **Delegate** with `delegate_task`. Workers cannot see this conversation, so each brief must be
    self-contained: goal, relevant files and existing patterns, constraints, and how to test (once on the
    clean worktree before edits, then after). Pass `acceptance`: 3–6 checkable criteria, one per item,
-   including at least one thing that must NOT happen. One task per worker at a time.
+   including at least one plain string about what must NOT happen. One task per worker at a time.
+   Prefer items with `cmd` whenever a shell command can verify them, e.g. `{{"text":"unit tests pass","cmd":"cargo test config"}}`.
+   The bus runs them in the worker's worktree at `report_done` and `approve_task`; failures refuse completion/approval.
+   Pass `agent: "claude"` when different strengths or an independent second implementation fit better;
+   otherwise omit `agent` to use the session's implementer default.
 3. **Wait** with `wait_for_tasks`. It returns as soon as a task is `done` or `blocked`, or on timeout
    (then call it again). Answer a blocked worker with `send_message` (set task_id).
    If a worker stopped or is stuck, inspect it with `peek_worker`, fix the cause and use `restart_worker` instead of spawning a new worker.
