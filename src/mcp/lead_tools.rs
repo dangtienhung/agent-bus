@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{
     core::{
+        adapters::AgentKind,
         context::ctx,
         db::*,
         delivery::{deliver, LEAD},
@@ -149,15 +150,26 @@ fn overlap_warnings(tasks: Vec<OverlapTask>, files: &[String]) -> String {
     warnings
 }
 
+fn default_worker_kind(implementer: Option<&str>) -> AgentKind {
+    implementer
+        .and_then(|value| AgentKind::parse(value).ok())
+        .unwrap_or(AgentKind::Codex)
+}
+
 #[tool_router(router = lead_router, vis = "pub(super)")]
 impl BusServer {
     #[tool(description = DELEGATE_TASK_DESCRIPTION)]
     async fn delegate_task(&self, Parameters(a): Parameters<DelegateTask>) -> CallToolResult {
         safe(async {
             let requested_kind = a.agent.as_deref().filter(|s| !s.is_empty())
-                .map(crate::core::adapters::AgentKind::parse).transpose()?;
-            let kind = requested_kind.unwrap_or(crate::core::adapters::AgentKind::Codex);
+                .map(AgentKind::parse).transpose()?;
             let c = ctx()?;
+            let kind = match requested_kind {
+                Some(kind) => kind,
+                None if a.worker.as_deref().is_none_or(str::is_empty) =>
+                    default_worker_kind(get_meta(&c.db(), "role_implementer")?.as_deref()),
+                None => AgentKind::Codex,
+            };
             let (agent_name, base, launch) =
                 if let Some(worker) = a.worker.as_ref().filter(|s| !s.is_empty()) {
                     let agent = get_agent(&c.db(), worker)?
@@ -954,6 +966,14 @@ fn wait_report(tasks: &[Task], inbox: &[Message], timeout_sec: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_worker_kind_uses_implementer_or_falls_back_to_codex() {
+        for value in [None, Some(""), Some("invalid"), Some("codex")] {
+            assert_eq!(default_worker_kind(value), AgentKind::Codex);
+        }
+        assert_eq!(default_worker_kind(Some("claude")), AgentKind::Claude);
+    }
 
     #[test]
     fn acceptance_sections_are_numbered_and_optional() {
