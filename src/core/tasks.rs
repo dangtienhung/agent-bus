@@ -175,6 +175,7 @@ pub async fn cancel_task(t: &Task, reason: &str) -> anyhow::Result<String> {
                 ),
             },
         )?;
+        crate::core::workers::wake_idle_generic_worker(&c.db(), &worker.name)?;
         if deliver(&worker.name).await? {
             note.push_str(&format!(" {} was told.", worker.name));
         } else {

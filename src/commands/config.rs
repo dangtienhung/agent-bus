@@ -28,6 +28,28 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn check_prints_generic_metadata_and_rejects_bad_names_without_bus_state() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("agent-bus.toml");
+        fs::write(
+            &file,
+            "[agents.opencode]\nadapter='generic'\ncommand=['fake','{prompt}']",
+        )
+        .unwrap();
+        assert!(check(root.path()).unwrap().starts_with("generic_agents = "));
+        fs::write(
+            &file,
+            "[agents.op-1]\nadapter='generic'\ncommand=['fake','{prompt}']",
+        )
+        .unwrap();
+        assert!(check(root.path())
+            .unwrap_err()
+            .to_string()
+            .contains("agents.op-1"));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn check_prints_planner_and_tester_roles() {
         let root = tempfile::tempdir().unwrap();
         fs::write(

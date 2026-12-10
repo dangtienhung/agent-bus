@@ -162,28 +162,30 @@ fn overlap_warnings(tasks: Vec<OverlapTask>, files: &[String]) -> String {
     warnings
 }
 
-fn default_worker_kind(implementer: Option<&str>) -> AgentKind {
+fn default_worker_kind(db: &Db, implementer: Option<&str>) -> AgentKind {
     implementer
-        .and_then(|value| AgentKind::parse(value).ok())
+        .and_then(|value| AgentKind::resolve(db, value).ok())
         .unwrap_or(AgentKind::Codex)
 }
 
 fn delegated_kind(
     db: &Db,
     role: TaskRole,
-    requested: Option<AgentKind>,
+    requested: Option<&AgentKind>,
     worker: Option<&str>,
 ) -> anyhow::Result<AgentKind> {
     if let Some(kind) = requested {
-        return Ok(kind);
+        return Ok(kind.clone());
     }
     if let Some(name) = worker.filter(|name| !name.is_empty()) {
         let worker =
             get_agent(db, name)?.ok_or_else(|| anyhow::anyhow!("No worker named '{name}'."))?;
-        return AgentKind::parse(worker.kind.as_deref().unwrap_or("codex"));
+        return Ok(AgentKind::parse(worker.kind.as_deref().unwrap_or("codex"))
+            .unwrap_or_else(|_| AgentKind::Generic(worker.kind.unwrap_or_default())));
     }
     let configured = get_meta(db, role.meta_key())?.filter(|kind| !kind.is_empty());
     Ok(default_worker_kind(
+        db,
         configured.or(get_meta(db, "role_implementer")?).as_deref(),
     ))
 }
@@ -260,18 +262,18 @@ impl BusServer {
     #[tool(description = DELEGATE_TASK_DESCRIPTION)]
     async fn delegate_task(&self, Parameters(a): Parameters<DelegateTask>) -> CallToolResult {
         safe(async {
+            let c = ctx()?;
             let requested_kind = a
                 .agent
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .map(AgentKind::parse)
+                .map(|value| AgentKind::resolve(&c.db(), value))
                 .transpose()?;
             let role = TaskRole::parse(a.role.as_deref())?;
             role.validate_acceptance(a.acceptance.as_deref().unwrap_or_default())?;
-            let c = ctx()?;
-            let kind = delegated_kind(&c.db(), role, requested_kind, a.worker.as_deref())?;
+            let kind = delegated_kind(&c.db(), role, requested_kind.as_ref(), a.worker.as_deref())?;
             let (agent_name, base, launch) =
-                select_worker(kind, requested_kind, a.worker.as_ref(), None)?;
+                select_worker(&kind, requested_kind.as_ref(), a.worker.as_ref(), None)?;
             let planner = if role == TaskRole::Planner {
                 Some(
                     get_agent(&c.db(), &agent_name)?
@@ -359,18 +361,24 @@ impl BusServer {
             crate::core::reviews::require_reviewable(&c.db(), &task, a.worker.as_deref())?;
             let implementer = get_agent(&c.db(), &task.worker)?
                 .ok_or_else(|| anyhow::anyhow!("No worker named '{}'.", task.worker))?;
-            let requested_kind = a.agent.as_deref().filter(|s| !s.is_empty()).map(AgentKind::parse).transpose()?;
-            let kind = match requested_kind {
-                Some(kind) => kind,
+            let requested_kind = a.agent.as_deref().filter(|s| !s.is_empty()).map(|value| AgentKind::resolve(&c.db(), value)).transpose()?;
+            let kind = match requested_kind.as_ref() {
+                Some(kind) => kind.clone(),
                 None if a.worker.as_deref().is_some_and(|s| !s.is_empty()) => {
                     let worker = get_agent(&c.db(), a.worker.as_deref().unwrap())?
                         .ok_or_else(|| anyhow::anyhow!("No worker named '{}'.", a.worker.as_deref().unwrap()))?;
-                    AgentKind::parse(worker.kind.as_deref().unwrap_or("codex"))?
+                    AgentKind::parse(worker.kind.as_deref().unwrap_or("codex"))
+                        .unwrap_or_else(|_| AgentKind::Generic(worker.kind.unwrap_or_default()))
                 }
-                None => crate::core::reviews::reviewer_kind(
-                    None, get_meta(&c.db(), "role_reviewer")?.as_deref(),
-                    AgentKind::parse(implementer.kind.as_deref().unwrap_or("codex"))?
-                )?,
+                None => {
+                    let db = c.db();
+                    crate::core::reviews::reviewer_kind(
+                        &db, None, get_meta(&db, "role_reviewer")?.as_deref(),
+                        &AgentKind::parse(implementer.kind.as_deref().unwrap_or("codex"))
+                            .unwrap_or_else(|_| AgentKind::Generic(implementer.kind.clone().unwrap_or_default()))
+                    )?
+                }
+
             };
             let worktree = crate::core::adapters::worktree(&implementer)?;
             let tree = snapshot_tree(worktree)?;
@@ -378,7 +386,7 @@ impl BusServer {
             let amendments = task_messages(&c.db(), &task.worker, "task_amended", task.id)?;
             let brief = review_brief(&task, &amendments, a.focus.as_deref())?;
             let title = format!("Review of task #{}: {}", task.id, task.title);
-            let (name, _, launch) = select_worker(kind, requested_kind, a.worker.as_ref(), Some(&task.worker))?;
+            let (name, _, launch) = select_worker(&kind, requested_kind.as_ref(), a.worker.as_ref(), Some(&task.worker))?;
             let reviewer = get_agent(&c.db(), &name)?.ok_or_else(|| anyhow::anyhow!("No worker named '{name}'."))?;
             prepare_review_worktree(&reviewer, &commit)?;
             let created = (|| -> anyhow::Result<i64> {
@@ -495,6 +503,9 @@ impl BusServer {
                             let _ = deliver(&t.worker).await;
                         }
                     }
+                }
+                for worker in report_idle_generic_workers(&tasks)? {
+                    let _ = deliver(&worker).await;
                 }
                 crate::core::run::report_run_over_budget(&c.db())?;
                 let unread = count_unread(&c.db(), LEAD, &UnreadFilter::default())?;
@@ -1209,6 +1220,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn generic_delegation_resolves_roles_explicit_and_named_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(dir.path()).unwrap();
+        set_meta(&db, "generic_agents", r#"{"opencode":{"command":["fake","{prompt}"],"env":{},"mcp_config":null,"turn_end":"idle","idle_after_sec":30}}"#).unwrap();
+        let kind = AgentKind::Generic("opencode".into());
+        db.execute(
+            "INSERT INTO agents(name,role,kind) VALUES('opencode-1','worker','opencode')",
+            [],
+        )
+        .unwrap();
+        set_meta(&db, "role_implementer", "opencode").unwrap();
+        for role in [TaskRole::Implementer, TaskRole::Planner, TaskRole::Tester] {
+            assert_eq!(delegated_kind(&db, role, None, None).unwrap(), kind);
+            assert_eq!(
+                delegated_kind(&db, role, None, Some("opencode-1")).unwrap(),
+                kind
+            );
+            assert_eq!(
+                delegated_kind(&db, role, Some(&kind), Some("missing")).unwrap(),
+                kind
+            );
+        }
+        set_meta(&db, "role_planner", "claude").unwrap();
+        assert_eq!(
+            delegated_kind(&db, TaskRole::Planner, None, None).unwrap(),
+            AgentKind::Claude
+        );
+        set_meta(&db, "generic_agents", "{}").unwrap();
+        assert!(AgentKind::resolve(&db, "opencode").is_err());
+        // A named legacy worker keeps its kind until launch can explain its removed definition.
+        assert_eq!(
+            delegated_kind(&db, TaskRole::Implementer, None, Some("opencode-1")).unwrap(),
+            kind
+        );
+    }
+
+    #[test]
     fn delegated_roles_choose_agent_then_worker_then_role_then_implementer_then_codex() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(dir.path()).unwrap();
@@ -1239,7 +1287,7 @@ mod tests {
                 AgentKind::Codex
             );
             assert_eq!(
-                delegated_kind(&db, role, Some(AgentKind::Codex), Some("gemini-1")).unwrap(),
+                delegated_kind(&db, role, Some(&AgentKind::Codex), Some("gemini-1")).unwrap(),
                 AgentKind::Codex
             );
             set_meta(&db, role.meta_key(), "").unwrap();
@@ -1276,11 +1324,13 @@ mod tests {
 
     #[test]
     fn default_worker_kind_uses_implementer_or_falls_back_to_codex() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(dir.path()).unwrap();
         for value in [None, Some(""), Some("invalid"), Some("codex")] {
-            assert_eq!(default_worker_kind(value), AgentKind::Codex);
+            assert_eq!(default_worker_kind(&db, value), AgentKind::Codex);
         }
-        assert_eq!(default_worker_kind(Some("claude")), AgentKind::Claude);
-        assert_eq!(default_worker_kind(Some("gemini")), AgentKind::Gemini);
+        assert_eq!(default_worker_kind(&db, Some("claude")), AgentKind::Claude);
+        assert_eq!(default_worker_kind(&db, Some("gemini")), AgentKind::Gemini);
     }
 
     #[test]

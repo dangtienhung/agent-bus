@@ -1,4 +1,5 @@
 use super::{
+    config::{substitute, GenericAgent},
     context::paths,
     db::{self, Agent, Db},
 };
@@ -6,18 +7,19 @@ use crate::{
     infra::shell::{shq, toml_str},
     prompts::worker::{worker_start_prompt, WORKER_RULES},
 };
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 pub const SAFE_CLAUDE_WORKER_ARGS: &str = "--permission-mode acceptEdits";
 pub const BYPASS_CLAUDE_WORKER_ARGS: &str = "--dangerously-skip-permissions";
 pub const SAFE_GEMINI_WORKER_ARGS: &str = "--approval-mode auto_edit";
 pub const BYPASS_GEMINI_WORKER_ARGS: &str = "--yolo";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentKind {
     Codex,
     Claude,
     Gemini,
+    Generic(String),
 }
 
 impl AgentKind {
@@ -30,17 +32,136 @@ impl AgentKind {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub fn resolve(db: &Db, value: &str) -> anyhow::Result<Self> {
+        if let Ok(kind) = Self::parse(value) {
+            return Ok(kind);
+        }
+        let definitions = generic_agents(db)?;
+        if definitions.contains_key(value) {
+            return Ok(Self::Generic(value.into()));
+        }
+        let defined = if definitions.is_empty() {
+            "none defined".into()
+        } else {
+            definitions.keys().cloned().collect::<Vec<_>>().join(", ")
+        };
+        anyhow::bail!("Unknown worker agent '{value}': expected codex, claude, gemini or a generic agent from agent-bus.toml (defined: {defined}).")
+    }
+
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Gemini => "gemini",
+            Self::Generic(name) => name,
         }
     }
 
-    pub fn matches(self, agent: &Agent) -> bool {
+    pub fn matches(&self, agent: &Agent) -> bool {
         agent.kind.as_deref().unwrap_or("codex") == self.as_str()
     }
+}
+
+pub(super) fn generic_agents(db: &Db) -> anyhow::Result<BTreeMap<String, GenericAgent>> {
+    Ok(serde_json::from_str(
+        &db::get_meta(db, "generic_agents")?.unwrap_or_else(|| "{}".into()),
+    )?)
+}
+
+fn substitute_json(
+    value: &serde_json::Value,
+    replace: &impl Fn(&str) -> String,
+) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => Value::String(substitute(text, replace)),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|v| substitute_json(v, replace)).collect())
+        }
+        Value::Object(items) => Value::Object(
+            items
+                .iter()
+                .map(|(key, value)| (substitute(key, replace), substitute_json(value, replace)))
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}
+
+pub(super) fn generic_agent(db: &Db, agent: &Agent) -> anyhow::Result<GenericAgent> {
+    let kind = agent.kind.as_deref().unwrap_or("codex");
+    generic_agents(db)?.remove(kind).ok_or_else(|| anyhow::anyhow!(
+        "Worker {} uses agent kind '{kind}', which agent-bus.toml no longer defines. Restore [agents.{kind}] and restart the session, or stop_worker it.", agent.name
+    ))
+}
+
+fn generic_script(db: &Db, agent: &Agent, dir: &Path, cli: &str) -> anyhow::Result<String> {
+    let definition = generic_agent(db, agent)?;
+    let wt = worktree(agent)?.to_string_lossy();
+    let bus = dir.to_string_lossy();
+    for path in [bus.as_ref(), cli, wt.as_ref()] {
+        anyhow::ensure!(
+            !path.contains('$'),
+            "Generic workers cannot run from a path containing '$': {path}"
+        );
+    }
+    let run = paths(dir).run;
+    fs::create_dir_all(&run)?;
+    let mcp = run.join(format!("{}-mcp.json", agent.name));
+    let start = worker_start_prompt(&agent.name);
+    let prompt = if definition.command.iter().any(|arg| arg.contains("{rules}")) {
+        start
+    } else {
+        format!("{WORKER_RULES}\n\n{start}")
+    };
+    let hook = |event| {
+        format!(
+            "AGENT_BUS_DIR={} {} hook {event} --agent {}",
+            shq(&bus),
+            shq(cli),
+            shq(&agent.name)
+        )
+    };
+    let stop = hook("worker-stop");
+    let busy = hook("worker-busy");
+    let mcp_path = mcp.to_string_lossy();
+    let replace = |token: &str| {
+        match token {
+            "{cli}" => cli,
+            "{agent}" => &agent.name,
+            "{bus_dir}" => &bus,
+            "{worktree}" => &wt,
+            "{mcp_config}" => &mcp_path,
+            "{prompt}" => &prompt,
+            "{rules}" => WORKER_RULES,
+            "{hook_stop}" => &stop,
+            "{hook_busy}" => &busy,
+            _ => token,
+        }
+        .to_owned()
+    };
+    if let Some(config) = &definition.mcp_config {
+        fs::write(
+            &mcp,
+            serde_json::to_vec_pretty(&substitute_json(config, &replace))?,
+        )?;
+    }
+    let mut command = format!("export AGENT_NAME={}\n", shq(&agent.name));
+    for (key, value) in &definition.env {
+        command.push_str(&format!(
+            "export {key}={}\n",
+            shq(&substitute(value, replace))
+        ));
+    }
+    command.push_str(
+        &definition
+            .command
+            .iter()
+            .map(|arg| shq(&substitute(arg, replace)))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    worker_shell(agent, dir, cli, &command)
 }
 
 /// Process-local Codex overrides; all session values are supplied by the caller.
@@ -141,7 +262,10 @@ pub fn launch_files(
     cli: &str,
     path_env: &str,
 ) -> anyhow::Result<String> {
-    match AgentKind::parse(agent.kind.as_deref().unwrap_or("codex"))? {
+    match AgentKind::parse(agent.kind.as_deref().unwrap_or("codex"))
+        .unwrap_or_else(|_| AgentKind::Generic(agent.kind.clone().unwrap_or_default()))
+    {
+        AgentKind::Generic(_) => generic_script(db, agent, dir, cli),
         AgentKind::Codex => worker_script(
             agent,
             dir,
@@ -263,6 +387,163 @@ mod tests {
     use crate::infra::shell::{run, RunOptions};
     use serde_json::{json, Value};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn generic_script_executes_literal_argv_env_and_substituted_mcp_in_its_worktree() {
+        for separate_rules in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let bus = dir.path().join("it's a bus");
+            let db = db::open_db(&bus).unwrap();
+            let wt = dir.path().join("it's a worktree");
+            fs::create_dir(&wt).unwrap();
+            let binary = dir.path().join("it's a fake");
+            let cli = dir.path().join("it's agent-bus");
+            let shell = dir.path().join("fake shell");
+            fs::write(&binary, "#!/bin/bash\nprintf '%s\\0' \"$PWD\" \"$AGENT_NAME\" \"$AGENT_BUS_DIR\" \"$CONFIG\" \"$EXTRA\" \"$STOP\" \"$BUSY\" \"$@\" > \"$CAPTURE\"\nexit 7\n").unwrap();
+            fs::write(&cli, "#!/bin/bash\nexit 0\n").unwrap();
+            fs::write(&shell, "#!/bin/bash\nexit 0\n").unwrap();
+            for file in [&binary, &cli, &shell] {
+                fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            db.execute("INSERT INTO agents(name,role,kind,worktree) VALUES('opencode-1','worker','opencode',?)", [wt.to_str().unwrap()]).unwrap();
+            let agent = db::get_agent(&db, "opencode-1").unwrap().unwrap();
+            let mut command = vec![
+                binary.to_string_lossy().into_owned(),
+                "--p".into(),
+                "{prompt}".into(),
+            ];
+            if separate_rules {
+                command.extend(["--rules".into(), "{rules}".into()]);
+            }
+            let extra = "it's literal \"quotes\" ; $(echo injected) {UPPER}";
+            let config = json!({
+                "opencode": {
+                    "command": command,
+                    "env": {"CONFIG": "{mcp_config}", "EXTRA": extra,
+                        "STOP": "{hook_stop}", "BUSY": "{hook_busy}"},
+                    "mcp_config": {
+                        "mcp": {"{agent}": {"command": ["{cli}", "mcp"],
+                            "env": {"AGENT_NAME": "{agent}", "AGENT_BUS_DIR": "{bus_dir}"},
+                            "worktree": "{worktree}", "config": "{mcp_config}",
+                            "hook": ["{hook_stop}", "{hook_busy}"], "other": [1, true, null]}},
+                    },
+                    "turn_end": "idle", "idle_after_sec": 30
+                }
+            });
+            db::set_meta(&db, "generic_agents", &config.to_string()).unwrap();
+            let script = launch_files(&db, &agent, &bus, cli.to_str().unwrap(), "/bin").unwrap();
+            let capture = dir.path().join("capture");
+            let result = run(
+                "bash",
+                &[],
+                &RunOptions {
+                    input: Some(&script),
+                    env: vec![
+                        ("CAPTURE".into(), capture.to_string_lossy().into_owned()),
+                        ("SHELL".into(), shell.to_string_lossy().into_owned()),
+                    ],
+                    ..Default::default()
+                },
+            );
+            assert!(result.ok, "{}", result.stderr);
+            assert!(result.stdout.contains("exited (exit 7)"));
+            let captured = fs::read_to_string(capture).unwrap();
+            let argv = captured.split_terminator('\0').collect::<Vec<_>>();
+            let mcp = paths(&bus).run.join("opencode-1-mcp.json");
+            let stop = format!(
+                "AGENT_BUS_DIR={} {} hook worker-stop --agent 'opencode-1'",
+                shq(bus.to_str().unwrap()),
+                shq(cli.to_str().unwrap())
+            );
+            let busy = stop.replace("worker-stop", "worker-busy");
+            let prompt = if separate_rules {
+                worker_start_prompt("opencode-1")
+            } else {
+                format!("{WORKER_RULES}\n\n{}", worker_start_prompt("opencode-1"))
+            };
+            let mut expected = vec![
+                wt.to_str().unwrap(),
+                "opencode-1",
+                bus.to_str().unwrap(),
+                mcp.to_str().unwrap(),
+                extra,
+                &stop,
+                &busy,
+                "--p",
+                &prompt,
+            ];
+            if separate_rules {
+                expected.extend(["--rules", WORKER_RULES]);
+            }
+            assert_eq!(argv, expected);
+            let json: Value = serde_json::from_slice(&fs::read(&mcp).unwrap()).unwrap();
+            assert_eq!(
+                json,
+                json!({"mcp": {"opencode-1": {
+                    "command": [cli, "mcp"],
+                    "env": {"AGENT_NAME": "opencode-1", "AGENT_BUS_DIR": bus},
+                    "worktree": wt, "config": mcp, "hook": [stop, busy], "other": [1, true, null]
+                }}})
+            );
+            assert_eq!(fs::read_dir(&wt).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn generic_launch_without_mcp_and_missing_definitions_and_dollar_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_db(dir.path()).unwrap();
+        db.execute("INSERT INTO agents(name,role,kind,worktree) VALUES('opencode-1','worker','opencode','/worktree')", []).unwrap();
+        let mut agent = db::get_agent(&db, "opencode-1").unwrap().unwrap();
+        let expected = "Worker opencode-1 uses agent kind 'opencode', which agent-bus.toml no longer defines. Restore [agents.opencode] and restart the session, or stop_worker it.";
+        assert_eq!(
+            launch_files(&db, &agent, dir.path(), "/cli", "")
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        db::set_meta(&db, "generic_agents", r#"{"opencode":{"command":["fake","{prompt}"],"env":{},"mcp_config":null,"turn_end":"idle","idle_after_sec":30}}"#).unwrap();
+        assert!(launch_files(&db, &agent, dir.path(), "/cli", "")
+            .unwrap()
+            .contains("'fake'"));
+        assert!(!paths(dir.path()).run.join("opencode-1-mcp.json").exists());
+        for (bus, cli, wt) in [
+            (dir.path().join("$bus"), "/cli", "/worktree"),
+            (dir.path().to_path_buf(), "/$cli", "/worktree"),
+            (dir.path().to_path_buf(), "/cli", "/$worktree"),
+        ] {
+            agent.worktree = Some(wt.into());
+            let error = launch_files(&db, &agent, &bus, cli, "")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("path containing '$'"), "{error}");
+            assert!(!paths(&bus).run.join("opencode-1-mcp.json").exists());
+        }
+    }
+
+    #[test]
+    fn generic_kind_resolution_uses_session_definitions_and_names_unknown_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_db(dir.path()).unwrap();
+        let error = AgentKind::resolve(&db, "unknown").unwrap_err().to_string();
+        assert!(error.contains("none defined"), "{error}");
+        db::set_meta(&db, "generic_agents", r#"{"opencode":{"command":["fake","{prompt}"],"env":{},"mcp_config":null,"turn_end":"idle","idle_after_sec":30}}"#).unwrap();
+        assert_eq!(
+            AgentKind::resolve(&db, "opencode").unwrap(),
+            AgentKind::Generic("opencode".into())
+        );
+        for name in ["codex", "claude", "gemini"] {
+            assert_eq!(
+                AgentKind::resolve(&db, name).unwrap(),
+                AgentKind::parse(name).unwrap()
+            );
+        }
+        assert!(AgentKind::parse("opencode").is_err());
+        assert!(AgentKind::resolve(&db, "unknown")
+            .unwrap_err()
+            .to_string()
+            .contains("defined: opencode"));
+    }
 
     #[test]
     fn failed_launch_cleanup_removes_only_that_workers_generated_files() {
