@@ -44,10 +44,10 @@ impl BusServer {
                 format!("Worktree: {} (branch {})", nullable(a.worktree.as_deref()), nullable(a.branch.as_deref()))
             };
             let mut parts = vec![format!("Task #{}: {}", t.id, t.title), location];
-            if t.review_round > 0 {
-                if let Some(feedback) = t.feedback.as_ref().filter(|f| !f.is_empty()) {
-                    parts.push(format!("## Review feedback (round {}) — fix these, then call report_done again\n{}", t.review_round, feedback));
-                }
+            if let Some(feedback) = t.feedback.as_ref().filter(|f| !f.is_empty()) {
+                // update_base sends feedback without a review round, so round 0 can carry feedback too.
+                let heading = if t.review_round > 0 { format!("Review feedback (round {})", t.review_round) } else { "Feedback from the lead".into() };
+                parts.push(format!("## {heading} — fix these, then call report_done again\n{feedback}"));
             }
             parts.push(format!("## Brief\n{}", t.brief));
             if !updates.is_empty() {
@@ -205,6 +205,10 @@ impl BusServer {
             let c = ctx()?;
             let t = require_task(a.task_id)?;
             if t.worker != self.me { return Ok(fail(format!("Task #{} is not yours.", a.task_id))); }
+            // A closed task (done, approved, merged, cancelled) must stay closed: only work in progress can block.
+            if !WORKING_TASK_STATUSES.contains(&t.status) && t.status != TaskStatus::Blocked {
+                return Ok(fail(format!("Task #{} is {}.", a.task_id, t.status.as_str())));
+            }
             {
                 let db = c.db();
                 update_task(&db, t.id, &TaskUpdate { status: Some(TaskStatus::Blocked), ..Default::default() })?;

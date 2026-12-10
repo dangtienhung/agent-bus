@@ -64,7 +64,9 @@ fn default_approve_task_skip_check() -> bool {
 pub const APPROVE_TASK_DESCRIPTION: &str =
     "Approve a finished task: run the project check (if configured), commit the \
     worker's changes on its branch and (by default) merge into the main branch. \
-    Refuses when the check fails or the merge would conflict.";
+    When the main branch moved, the changes are first moved onto it, so the \
+    checks run on the result that is merged. Refuses when a check fails or the \
+    merge would conflict.";
 
 #[derive(Deserialize, JsonSchema)]
 pub struct CancelTask {
@@ -241,7 +243,7 @@ pub const REQUEST_CHANGES_DESCRIPTION: &str =
     and numbered. With update_base, the bus first moves the worker's changes \
     onto the latest main branch (when get_task_diff reports a conflict); \
     conflicting files get conflict markers and the worker is told to resolve \
-    them.";
+    them. A call with update_base does not use a review round.";
 
 #[derive(Deserialize, JsonSchema)]
 pub struct SendMessage {

@@ -9,21 +9,30 @@ fn read_stdin() {
     let _ = std::io::stdin().read_to_string(&mut String::new());
 }
 
+/// One IMMEDIATE transaction: `deliver` skips a busy lead, so a message posted between the
+/// inbox read and the idle update would otherwise wait with nobody left to wake the lead.
+fn lead_stop_in_db(db: &crate::core::db::Db) -> anyhow::Result<Option<serde_json::Value>> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let messages = undelivered(&tx, LEAD)?;
+    let result = if messages.is_empty() {
+        set_agent_status(&tx, LEAD, AgentStatus::Idle)?;
+        None
+    } else {
+        mark_delivered(&tx, &messages.iter().map(|m| m.id).collect::<Vec<_>>())?;
+        set_agent_status(&tx, LEAD, AgentStatus::Busy)?;
+        Some(serde_json::json!({ "decision": "block", "reason": summarize(&messages, true) }))
+    };
+    tx.commit()?;
+    Ok(result)
+}
+
 pub fn claude_stop() -> anyhow::Result<()> {
     read_stdin();
     let c = ctx()?;
     let _ = crate::core::progress::write_progress(&c.dir, &c.db());
-    let db = c.db();
-    let messages = undelivered(&db, LEAD)?;
-    if !messages.is_empty() {
-        mark_delivered(&db, &messages.iter().map(|m| m.id).collect::<Vec<_>>())?;
-        set_agent_status(&db, LEAD, AgentStatus::Busy)?;
-        let result =
-            serde_json::json!({ "decision": "block", "reason": summarize(&messages, true) });
+    if let Some(result) = lead_stop_in_db(&c.db())? {
         std::io::stdout().write_all(result.to_string().as_bytes())?;
-        return Ok(());
     }
-    set_agent_status(&db, LEAD, AgentStatus::Idle)?;
     Ok(())
 }
 
@@ -112,6 +121,77 @@ mod tests {
         .unwrap();
         db::set_current_task(&db, "claude-1", Some(task)).unwrap();
         (dir, db, task)
+    }
+
+    #[test]
+    fn lead_stop_blocks_on_waiting_messages_else_goes_idle() {
+        let (_dir, db, task) = worker();
+        assert!(lead_stop_in_db(&db).unwrap().is_none());
+        assert_eq!(
+            db::get_agent(&db, LEAD).unwrap().unwrap().status,
+            AgentStatus::Idle
+        );
+        db::post_message(
+            &db,
+            &NewMessage {
+                from: "claude-1",
+                to: LEAD,
+                kind: "task_done",
+                task_id: Some(task),
+                body: "Finished",
+            },
+        )
+        .unwrap();
+        let block = lead_stop_in_db(&db).unwrap().unwrap();
+        assert_eq!(block["decision"], "block");
+        assert!(block["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("[agent-bus] claude-1 finished task #{task}.")));
+        assert!(undelivered(&db, LEAD).unwrap().is_empty());
+        assert_eq!(
+            db::get_agent(&db, LEAD).unwrap().unwrap().status,
+            AgentStatus::Busy
+        );
+        // Delivery is not reading: wait_for_tasks / read_inbox still see the message.
+        assert_eq!(db::read_inbox(&db, LEAD).unwrap().len(), 1);
+        assert!(lead_stop_in_db(&db).unwrap().is_none());
+        assert_eq!(
+            db::get_agent(&db, LEAD).unwrap().unwrap().status,
+            AgentStatus::Idle
+        );
+    }
+
+    #[test]
+    fn lead_stop_waits_for_a_concurrent_writer_instead_of_stranding_its_message() {
+        let (dir, db, task) = worker();
+        // Another process (a worker's report_done) holds the write lock and posts a message.
+        let other = db::open_db(dir.path()).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        db::post_message(
+            &other,
+            &NewMessage {
+                from: "claude-1",
+                to: LEAD,
+                kind: "task_done",
+                task_id: Some(task),
+                body: "Finished",
+            },
+        )
+        .unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        // The hook must queue behind the writer and then see its message, not go idle around it.
+        let block = lead_stop_in_db(&db).unwrap();
+        writer.join().unwrap();
+        assert!(block.is_some());
+        assert!(undelivered(&db, LEAD).unwrap().is_empty());
+        assert_eq!(
+            db::get_agent(&db, LEAD).unwrap().unwrap().status,
+            AgentStatus::Busy
+        );
     }
 
     #[test]

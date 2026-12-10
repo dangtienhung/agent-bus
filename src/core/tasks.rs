@@ -50,14 +50,23 @@ pub async fn cancel_task(t: &Task, reason: &str) -> anyhow::Result<String> {
     let Some(worker) = worker else {
         return Ok(note);
     };
+    // The worktree belongs to whatever task the worker holds now: never discard another task's work.
+    let holds = worker.current_task == Some(t.id);
     if let Some(wt) = worker.worktree.as_deref().filter(|wt| !wt.is_empty()) {
-        if t.kind.as_deref() != Some("review") {
-            discard_changes(Path::new(wt), &t.base_commit)?;
+        if holds {
+            if t.kind.as_deref() != Some("review") {
+                discard_changes(Path::new(wt), &t.base_commit)?;
+            }
+            note.push_str(&format!(
+                " Discarded {}'s uncommitted changes.",
+                worker.name
+            ));
+        } else {
+            note.push_str(&format!(
+                " {} no longer holds it, so its worktree was left alone.",
+                worker.name
+            ));
         }
-        note.push_str(&format!(
-            " Discarded {}'s uncommitted changes.",
-            worker.name
-        ));
     }
     if worker.status != AgentStatus::Stopped {
         let reason = if reason.is_empty() {

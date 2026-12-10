@@ -82,7 +82,7 @@ Keep titles short. Never put secrets (tokens, passwords, .env values) in a brief
   or a fresh subagent given the diff and acceptance criteria, not your conclusion. Verify every finding before
   acting; call `request_changes` / `approve_task` on the implementation task, never the review task.
 - Problems: `request_changes` with concrete, numbered feedback. Never fix the worker's files yourself.
-- "Merge check" reports a conflict: `request_changes` with `update_base: true`.
+- "Merge check" reports a conflict: `request_changes` with `update_base: true` (uses no review round).
 - All good: `approve_task` with a short `rationale` naming the criteria checked. Decisions are logged in
   `.agent-bus/logs/reviews.jsonl`; inspect them with `agent-bus status --reviews [N]`.
 - If the approval check fails, send its output back with `request_changes`. When the same kind of problem needs

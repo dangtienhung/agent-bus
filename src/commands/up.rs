@@ -3,7 +3,7 @@ use crate::commands::run::RunConfig;
 use crate::core::adapters::{BYPASS_CLAUDE_WORKER_ARGS, SAFE_CLAUDE_WORKER_ARGS};
 use crate::core::config::{self, ProjectConfig};
 use crate::core::context::{paths, self_exe, Paths, BUS_DIR_NAME};
-use crate::core::db::{open_db, set_meta, DEFAULT_STARTUP_STALL_SEC};
+use crate::core::db::{open_db, set_meta, DEFAULT_STARTUP_STALL_SEC, DEFAULT_WORKER_SILENT_SEC};
 use crate::core::workers::DEFAULT_TASK_BUDGET_MIN;
 use crate::infra::git::{current_branch, exclude_locally, git_root, has_commits, uncommitted};
 use crate::infra::shell::{resolve_bin, shq, which};
@@ -260,6 +260,20 @@ fn startup_stall_timeout(raw: Option<&str>) -> anyhow::Result<u64> {
     anyhow::bail!("AGENT_BUS_STARTUP_STALL_SEC must be a non-negative integer (seconds).")
 }
 
+fn worker_silent_timeout(raw: Option<&str>) -> anyhow::Result<u64> {
+    let name = "AGENT_BUS_WORKER_SILENT_SEC";
+    let default = DEFAULT_WORKER_SILENT_SEC.to_string();
+    let raw = raw.unwrap_or(&default);
+    if !raw.is_empty() {
+        if let Ok(n) =
+            nonnegative_int_opt(&[name.into(), raw.into()], name, DEFAULT_WORKER_SILENT_SEC)
+        {
+            return Ok(n as u64);
+        }
+    }
+    anyhow::bail!("AGENT_BUS_WORKER_SILENT_SEC must be a non-negative integer (seconds).")
+}
+
 fn task_budget(args: &[String], env: Option<&str>) -> anyhow::Result<i64> {
     let name = "--task-budget-min / AGENT_BUS_TASK_BUDGET_MIN";
     let default = DEFAULT_TASK_BUDGET_MIN.to_string();
@@ -500,6 +514,8 @@ pub(super) fn start_session(args: &[String], run: Option<RunConfig>) -> anyhow::
     let timeout = check_timeout(std::env::var("AGENT_BUS_CHECK_TIMEOUT_SEC").ok().as_deref())?;
     let startup_stall =
         startup_stall_timeout(std::env::var("AGENT_BUS_STARTUP_STALL_SEC").ok().as_deref())?;
+    let worker_silent =
+        worker_silent_timeout(std::env::var("AGENT_BUS_WORKER_SILENT_SEC").ok().as_deref())?;
     let run_prompt = if let Some(config) = &run {
         let (run_branch, prompt) = config.prepare(&db, root_path, &p, &branch)?;
         branch = run_branch;
@@ -529,6 +545,7 @@ pub(super) fn start_session(args: &[String], run: Option<RunConfig>) -> anyhow::
         ("session", session.clone()),
         ("check_timeout_sec", timeout.to_string()),
         ("startup_stall_sec", startup_stall.to_string()),
+        ("worker_silent_sec", worker_silent.to_string()),
     ];
     for (k, v) in meta.into_iter().chain(settings.meta_pairs()) {
         set_meta(&db, k, &v)?;
@@ -966,6 +983,19 @@ reviewer = "codex"
             );
         }
         assert!(layout(&["--layout".into()], None).is_err());
+    }
+
+    #[test]
+    fn worker_silent_timeouts_allow_zero_and_reject_other_values() {
+        assert_eq!(worker_silent_timeout(None).unwrap(), 600);
+        assert_eq!(worker_silent_timeout(Some("0")).unwrap(), 0);
+        assert_eq!(worker_silent_timeout(Some(" 90 ")).unwrap(), 90);
+        for raw in ["", " ", "-1", "1.5", "NaN", "2x"] {
+            assert_eq!(
+                worker_silent_timeout(Some(raw)).unwrap_err().to_string(),
+                "AGENT_BUS_WORKER_SILENT_SEC must be a non-negative integer (seconds)."
+            );
+        }
     }
 
     #[test]

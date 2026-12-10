@@ -8,7 +8,16 @@ use crate::core::{
 };
 use crate::infra::{git, shell::shq};
 use rusqlite::{params, Transaction, TransactionBehavior};
-use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    hash::{Hash, Hasher},
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    sync::{Mutex, OnceLock, PoisonError},
+    time::{Duration, Instant},
+};
 
 use super::adapters::{self, worktree, AgentKind};
 #[cfg(test)]
@@ -332,6 +341,103 @@ pub fn report_worker_not_started(task: &db::Task) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+struct PaneWatch {
+    digest: u64,
+    since: Instant,
+    reported: bool,
+}
+
+/// What each busy worker's pane last showed. Only this process (the lead's `wait_for_tasks`)
+/// uses it, so it may live in memory: after a lead restart the clock simply starts again.
+static PANE_WATCH: OnceLock<Mutex<HashMap<String, PaneWatch>>> = OnceLock::new();
+
+/// How long the pane has shown the same content, the first time that reaches `threshold`.
+/// New content starts the clock again, so each silence is reported once.
+fn observe(
+    watch: &mut HashMap<String, PaneWatch>,
+    worker: &str,
+    digest: u64,
+    now: Instant,
+    threshold: Duration,
+) -> Option<Duration> {
+    match watch.get_mut(worker) {
+        Some(seen) if seen.digest == digest => {
+            let silent = now.saturating_duration_since(seen.since);
+            if seen.reported || silent < threshold {
+                return None;
+            }
+            seen.reported = true;
+            Some(silent)
+        }
+        _ => {
+            watch.insert(
+                worker.into(),
+                PaneWatch {
+                    digest,
+                    since: now,
+                    reported: false,
+                },
+            );
+            None
+        }
+    }
+}
+
+/// A working Codex or Claude redraws its pane all the time (spinner, elapsed time). A worker
+/// the bus still sees as busy whose pane has stopped changing has lost its turn without the
+/// turn-end hook: interrupted, an API error, a usage limit, a prompt waiting for input. Busy
+/// never expires by itself, so tell the lead once and mark the worker idle; the caller then
+/// calls `deliver`, which types the notices that were held for the end of that turn.
+pub fn report_worker_silent(task: &db::Task) -> anyhow::Result<bool> {
+    let c = ctx()?;
+    let db = c.db();
+    let threshold = db::get_meta(&db, "worker_silent_sec")?
+        .map(|s| s.parse::<u64>())
+        .transpose()?
+        .unwrap_or(db::DEFAULT_WORKER_SILENT_SEC as u64);
+    let mut watch = PANE_WATCH
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let busy = db::get_agent(&db, &task.worker)?
+        .filter(|agent| threshold != 0 && agent.status == AgentStatus::Busy);
+    let captured = busy.as_ref().and_then(|agent| {
+        let pane = agent.pane_id.as_deref()?;
+        Some((agent, c.tmux.capture(pane, 40).ok()?))
+    });
+    let Some((agent, captured)) = captured else {
+        watch.remove(&task.worker);
+        return Ok(false);
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    captured.hash(&mut hasher);
+    let silent = observe(
+        &mut watch,
+        &agent.name,
+        hasher.finish(),
+        Instant::now(),
+        Duration::from_secs(threshold),
+    );
+    drop(watch);
+    let Some(silent) = silent else {
+        return Ok(false);
+    };
+    let silent = match silent.as_secs() {
+        seconds if seconds < 120 => format!("{seconds} s"),
+        seconds => format!("{} min", seconds / 60),
+    };
+    let waiting = match db::undelivered(&db, &agent.name)?.len() {
+        0 => String::new(),
+        n => format!(" and types the {n} notice(s) that were waiting for the end of its turn"),
+    };
+    db::post_message(&db, &NewMessage {
+        from: &agent.name, to: LEAD, kind: "worker_silent", task_id: Some(task.id),
+        body: &format!("{} has been busy on task #{} for {silent} without any change in its pane. Its turn probably ended without telling the bus (interrupted, an API error, a usage limit, or a prompt waiting for input). Last lines of its pane:\n{}\nThe bus now treats it as idle{waiting}. If it does not continue, send_message to nudge it, or restart_worker to relaunch it on the same task.", agent.name, task.id, pane_tail(&captured)),
+    })?;
+    db::set_agent_status(&db, &agent.name, AgentStatus::Idle)?;
+    Ok(true)
+}
+
 pub fn report_task_over_budget(task: &db::Task) -> anyhow::Result<bool> {
     report_task_over_budget_in_db(&ctx()?.db(), task)
 }
@@ -540,6 +646,29 @@ pub fn stop_worker(name: &str, remove_wt: bool) -> anyhow::Result<String> {
 mod tests {
     use super::*;
     use crate::core::db::AgentStatus;
+
+    #[test]
+    fn an_unchanged_pane_is_reported_once_per_silence() {
+        let mut watch = HashMap::new();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let limit = Duration::from_secs(600);
+        let mut see =
+            |worker: &str, digest, seconds| observe(&mut watch, worker, digest, at(seconds), limit);
+        assert_eq!(see("codex-1", 1, 0), None);
+        assert_eq!(see("codex-1", 1, 599), None);
+        // A pane that keeps changing is a worker at work, however long it takes.
+        assert_eq!(see("codex-2", 1, 0), None);
+        assert_eq!(see("codex-2", 2, 599), None);
+        assert_eq!(see("codex-2", 3, 1300), None);
+        assert_eq!(see("codex-1", 1, 600), Some(Duration::from_secs(600)));
+        assert_eq!(see("codex-1", 1, 5000), None);
+        // New content (a typed notice, a restart) starts the clock again.
+        assert_eq!(see("codex-1", 2, 5001), None);
+        assert_eq!(see("codex-1", 2, 5600), None);
+        assert_eq!(see("codex-1", 2, 5700), Some(Duration::from_secs(699)));
+        assert_eq!(see("codex-2", 3, 1900), Some(Duration::from_secs(600)));
+    }
 
     #[test]
     fn detached_workers_cannot_be_reused_revived_or_refreshed() {

@@ -16,6 +16,20 @@ All notable changes to this project are documented here. The format follows [Kee
 - `--run-budget-min N` / `AGENT_BUS_RUN_BUDGET_MIN` (default 240, `0` disables): `wait_for_tasks` tells the lead once to wrap up with `needs_human` when the run exceeds its budget.
 - `finish_run` lead tool records `succeeded`, `failed` or `needs_human` with a summary and writes `.agent-bus/run/report.md`; success is refused while tasks are open.
 - `.agent-bus/run/goal.md` saves the goal; `.agent-bus/run/progress.md` is regenerated after every lead turn and printed by `agent-bus status --progress`.
+- `wait_for_tasks` reports a busy worker whose pane has not changed for `AGENT_BUS_WORKER_SILENT_SEC` (default 600, `0` disables) with one `worker_silent` message and the pane tail, marks the worker idle and types the notices that were held for the end of its turn. Busy used to last until a turn-end hook fired, which never happens after an interrupted turn, an API error or a usage limit.
+
+### Changed
+
+- `request_changes` with `update_base: true` no longer uses a review round and is allowed after the `max_rounds` limit: moving the work onto a main branch that moved is not review feedback. `get_task` shows such feedback as "Feedback from the lead" when the task has no review round yet.
+- `approve_task` moves the worker's changes onto the main branch first when it moved and the change merges cleanly (git ≥ 2.38), so the project check and acceptance commands run on the tree that is merged. Two tasks that pass alone but break together are no longer merged. A failed check then leaves the worktree on the new base; if the main branch moves again while the checks run, nothing is committed.
+
+### Fixed
+
+- A lead `send_message` or `amend_task` restarts a working task's reminders. After the first `worker_stalled`, later turns that ended without a report were silent.
+- A notice that could not be typed into a pane is no longer marked delivered.
+- `report_blocked` is refused on a task that is no longer in progress or blocked, so a worker that has not seen a cancellation yet cannot reopen a cancelled, done, approved or merged task. `cancel_task` discards a worktree only while its worker still holds that task.
+- `approve_task` merges the worker branch when the worker committed its own work: such a task was recorded as `merged` with "Nothing to commit" while the commit stayed on `agent/<worker>`.
+- The lead's Stop hook reads waiting notices and marks the lead idle in one `IMMEDIATE` transaction. A message posted between the two steps could be left undelivered with the lead idle.
 
 ## [0.2.0] - 2026-12-10
 
