@@ -62,6 +62,80 @@ fn next_name(c: &Ctx, kind: AgentKind) -> anyhow::Result<String> {
     unreachable!("worker names exhausted")
 }
 
+pub fn select_worker(
+    kind: AgentKind,
+    requested_kind: Option<AgentKind>,
+    worker: Option<&String>,
+    excluded: Option<&str>,
+) -> anyhow::Result<(String, String, &'static str)> {
+    let c = ctx()?;
+    let selected = if let Some(worker) = worker.filter(|s| !s.is_empty()) {
+        let agent = db::get_agent(&c.db(), worker)?
+            .ok_or_else(|| anyhow::anyhow!("No worker named '{worker}'."))?;
+        anyhow::ensure!(
+            requested_kind.is_none_or(|kind| kind.matches(&agent)),
+            "Worker {worker} is not a {} worker.",
+            kind.as_str()
+        );
+        anyhow::ensure!(
+            Some(agent.name.as_str()) != excluded,
+            "The implementing worker {worker} cannot review its own task."
+        );
+        let reuse = reusable(&agent);
+        if !reuse.ok {
+            anyhow::bail!(
+                "Cannot assign to {worker}: {}.",
+                reuse.why.as_deref().unwrap_or("undefined")
+            );
+        }
+        let base = refresh_worktree(&agent)?;
+        (agent.name, base, "")
+    } else if let Some(idle) = active_workers()?
+        .into_iter()
+        .find(|a| Some(a.name.as_str()) != excluded && kind.matches(a) && reusable(a).ok)
+    {
+        let base = refresh_worktree(&idle)?;
+        (idle.name, base, "")
+    } else {
+        let workers = active_workers()?;
+        if workers.len() >= c.max_workers as usize {
+            let idle = workers
+                .iter()
+                .filter(|a| !kind.matches(a) && reusable(a).ok)
+                .collect::<Vec<_>>();
+            if let Some(other) = idle.first() {
+                let other_kind = other.kind.as_deref().unwrap_or("codex");
+                let names = idle
+                    .iter()
+                    .map(|a| a.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                anyhow::bail!(
+                                "All {} worker slots are used (idle {other_kind} workers: {names}). Stop one with stop_worker to start a {} worker, or delegate with agent \"{other_kind}\".",
+                                c.max_workers, kind.as_str()
+                            );
+            }
+            anyhow::bail!(
+                "All {} workers are busy. Wait (wait_for_tasks) or stop a worker.",
+                c.max_workers
+            );
+        }
+        let mut stopped = db::list_agents(&c.db())?;
+        stopped.sort_by_key(|a| worker_number(&a.name));
+        if let Some(agent) = stopped
+            .into_iter()
+            .find(|a| Some(a.name.as_str()) != excluded && kind.matches(a) && revivable(a))
+        {
+            let base = refresh_worktree(&agent)?;
+            (agent.name, base, " (restarted worker)")
+        } else {
+            let (agent, base) = prepare_worker(kind)?;
+            (agent.name, base, " (new worker)")
+        }
+    };
+    Ok(selected)
+}
+
 pub fn prepare_worker(kind: AgentKind) -> anyhow::Result<(Agent, String)> {
     let c = ctx()?;
     let name = next_name(c, kind)?;
@@ -199,6 +273,7 @@ pub fn revivable(a: &Agent) -> bool {
         if a.role != "worker" || a.status != AgentStatus::Stopped || !worktree(a)?.is_dir() {
             return Ok(false);
         }
+        require_worker_branch(a)?;
         let c = ctx()?;
         if let Some(id) = a.current_task {
             if db::get_task(&c.db(), id)?.is_some_and(|t| OPEN_TASK_STATUSES.contains(&t.status)) {
@@ -294,10 +369,11 @@ fn report_task_over_budget_in_db(db: &db::Db, task: &db::Task) -> anyhow::Result
 
 pub fn reusable(a: &Agent) -> Reuse {
     let check = || -> anyhow::Result<Option<String>> {
-        let c = ctx()?;
         if a.role != "worker" {
             return Ok(Some("not a worker".into()));
         }
+        require_worker_branch(a)?;
+        let c = ctx()?;
         if a.status == AgentStatus::Stopped || !c.tmux.pane_alive(a.pane_id.as_deref()) {
             return Ok(Some("it has stopped".into()));
         }
@@ -328,11 +404,54 @@ pub fn reusable(a: &Agent) -> Reuse {
     }
 }
 
+fn require_worker_branch(a: &Agent) -> anyhow::Result<()> {
+    let branch = a
+        .branch
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("Worker {} has no branch.", a.name))?;
+    anyhow::ensure!(
+        git::current_branch(worktree(a)?).as_deref() == Some(branch),
+        "its worktree is not on branch {branch}"
+    );
+    Ok(())
+}
+
 pub fn refresh_worktree(a: &Agent) -> anyhow::Result<String> {
+    require_worker_branch(a)?;
     let c = ctx()?;
     let base = git::head(&c.root)?;
     git::reset_to(worktree(a)?, &base)?;
     Ok(base)
+}
+
+pub fn prepare_review_worktree(agent: &Agent, commit: &str) -> anyhow::Result<()> {
+    git::checkout(worktree(agent)?, commit, true)
+}
+
+pub fn restore_review_worktree(agent: &Agent, commit: &str) -> anyhow::Result<()> {
+    restore_review_worktree_at(agent, commit, &ctx()?.root)
+}
+
+fn restore_review_worktree_at(agent: &Agent, commit: &str, root: &Path) -> anyhow::Result<()> {
+    let branch = agent
+        .branch
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("Worker {} has no branch.", agent.name))?;
+    git::discard_review_changes(worktree(agent)?, commit)?;
+    git::checkout(worktree(agent)?, branch, false)?;
+    git::reset_to(worktree(agent)?, &git::head(root)?)?;
+    Ok(())
+}
+
+/// Refuse and discard edits before accepting any review result.
+pub fn review_is_unchanged(agent: &Agent, task: &db::Task) -> anyhow::Result<bool> {
+    anyhow::ensure!(git::current_branch(worktree(agent)?).is_none(),
+        "Review not reported: the worktree must be detached at its review snapshot; no branch was reset.");
+    if Some(git::snapshot_tree(worktree(agent)?)?.as_str()) == task.reviewed_tree.as_deref() {
+        return Ok(true);
+    }
+    git::discard_review_changes(worktree(agent)?, &task.base_commit)?;
+    Ok(false)
 }
 
 pub fn report_worker_stopped(name: &str) -> anyhow::Result<bool> {
@@ -367,7 +486,8 @@ pub fn report_worker_stopped(name: &str) -> anyhow::Result<bool> {
 
 pub fn stop_worker(name: &str, remove_wt: bool) -> anyhow::Result<String> {
     let c = ctx()?;
-    let db = c.db();
+    let connection = c.db();
+    let db = Transaction::new_unchecked(&connection, TransactionBehavior::Immediate)?;
     let a = db::get_agent(&db, name)?
         .filter(|a| a.role == "worker")
         .ok_or_else(|| anyhow::anyhow!("No worker named '{name}'."))?;
@@ -385,6 +505,9 @@ pub fn stop_worker(name: &str, remove_wt: bool) -> anyhow::Result<String> {
         .transpose()?
         .flatten();
     if let Some(t) = task.filter(|t| OPEN_TASK_STATUSES.contains(&t.status)) {
+        if t.kind.as_deref() == Some("review") && worktree(&a)?.is_dir() {
+            restore_review_worktree(&a, &t.base_commit)?;
+        }
         db::update_task(
             &db,
             t.id,
@@ -396,6 +519,7 @@ pub fn stop_worker(name: &str, remove_wt: bool) -> anyhow::Result<String> {
         note.push_str(&format!(" Task #{} cancelled.", t.id));
     }
     db::set_current_task(&db, name, None)?;
+    db.commit()?;
     if let Some(wt) = a
         .worktree
         .as_deref()
@@ -416,6 +540,170 @@ pub fn stop_worker(name: &str, remove_wt: bool) -> anyhow::Result<String> {
 mod tests {
     use super::*;
     use crate::core::db::AgentStatus;
+
+    #[test]
+    fn detached_workers_cannot_be_reused_revived_or_refreshed() {
+        use crate::infra::shell::{must, RunOptions};
+        let dir = tempfile::tempdir().unwrap();
+        must(
+            "git",
+            &["init", "-q", "-b", "agent/codex-1"],
+            &RunOptions {
+                cwd: Some(dir.path()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fs::write(dir.path().join("code"), "base").unwrap();
+        git::commit_all(dir.path(), "base").unwrap();
+        let base = git::head(dir.path()).unwrap();
+        let bus = tempfile::tempdir().unwrap();
+        let db = db::open_db(bus.path()).unwrap();
+        db.execute("INSERT INTO agents(name, role, status, worktree, branch) VALUES ('codex-1', 'worker', 'idle', ?, 'agent/codex-1')",
+            [dir.path().to_str().unwrap()]).unwrap();
+        let mut agent = db::get_agent(&db, "codex-1").unwrap().unwrap();
+        git::checkout(dir.path(), &base, true).unwrap();
+        assert!(git::is_clean(dir.path()).unwrap());
+        let reuse = reusable(&agent);
+        assert!(!reuse.ok);
+        assert_eq!(
+            reuse.why.as_deref(),
+            Some("its worktree is not on branch agent/codex-1")
+        );
+        assert!(refresh_worktree(&agent)
+            .unwrap_err()
+            .to_string()
+            .contains("not on branch"));
+        agent.status = AgentStatus::Stopped;
+        assert!(!revivable(&agent));
+        assert_eq!(git::head(dir.path()).unwrap(), base);
+        assert!(git::current_branch(dir.path()).is_none());
+    }
+
+    #[test]
+    fn review_snapshot_is_exact_edits_are_discarded_and_branch_is_restored() {
+        use crate::infra::shell::{must, RunOptions};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        let run = |dir: &Path, args: &[&str]| {
+            must(
+                "git",
+                args,
+                &RunOptions {
+                    cwd: Some(dir),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .trim()
+            .to_owned()
+        };
+        run(&root, &["init", "-q", "-b", "main"]);
+        fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        fs::write(root.join("app"), "base\n").unwrap();
+        git::commit_all(&root, "base").unwrap();
+        let base = git::head(&root).unwrap();
+        let implementation = tmp.path().join("implementation");
+        let reviewer = tmp.path().join("reviewer");
+        git::add_worktree(&root, &implementation, "agent/codex-1", &base).unwrap();
+        git::add_worktree(&root, &reviewer, "agent/claude-1", &base).unwrap();
+        fs::write(implementation.join("app"), "staged\n").unwrap();
+        run(&implementation, &["add", "app"]);
+        fs::write(implementation.join("app"), "unstaged\n").unwrap();
+        fs::write(implementation.join("new"), "new\n").unwrap();
+        let index_path =
+            implementation.join(run(&implementation, &["rev-parse", "--git-path", "index"]));
+        let index = fs::read(&index_path).unwrap();
+        let tree = git::snapshot_tree(&implementation).unwrap();
+        let commit = git::review_commit(&implementation, &tree, &base).unwrap();
+        assert_eq!(fs::read(&index_path).unwrap(), index);
+        assert_eq!(git::head(&implementation).unwrap(), base);
+        assert_eq!(
+            run(&implementation, &["rev-parse", &format!("{commit}^")]),
+            base
+        );
+        let db = db::open_db(&tmp.path().join("bus")).unwrap();
+        db.execute("INSERT INTO agents(name, role, kind, worktree, branch) VALUES ('claude-1', 'worker', 'claude', ?, 'agent/claude-1')", [reviewer.to_str().unwrap()]).unwrap();
+        let agent = db::get_agent(&db, "claude-1").unwrap().unwrap();
+        let id = db::create_task(
+            &db,
+            &db::NewTask {
+                acceptance: None,
+                title: "review",
+                brief: "review",
+                worker: "claude-1",
+                base: &commit,
+            },
+        )
+        .unwrap();
+        db::update_task(
+            &db,
+            id,
+            &TaskUpdate {
+                kind: Some("review".into()),
+                reviewed_tree: Some(tree.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let task = db::get_task(&db, id).unwrap().unwrap();
+        prepare_review_worktree(&agent, &commit).unwrap();
+        assert!(git::current_branch(&reviewer).is_none());
+        assert_eq!(git::snapshot_tree(&reviewer).unwrap(), tree);
+        assert_eq!(run(&root, &["rev-parse", "agent/claude-1"]), base);
+        fs::create_dir(reviewer.join("target")).unwrap();
+        fs::write(reviewer.join("target/build"), "allowed build output").unwrap();
+        assert!(review_is_unchanged(&agent, &task).unwrap());
+        for change in ["modify", "delete", "create"] {
+            match change {
+                "modify" => fs::write(reviewer.join("app"), "edited").unwrap(),
+                "delete" => fs::remove_file(reviewer.join("app")).unwrap(),
+                _ => fs::write(reviewer.join("stray"), "untracked").unwrap(),
+            }
+            assert!(!review_is_unchanged(&agent, &task).unwrap());
+            assert!(review_is_unchanged(&agent, &task).unwrap());
+            assert_eq!(git::head(&reviewer).unwrap(), commit);
+            assert!(git::current_branch(&reviewer).is_none());
+            assert!(db::get_task(&db, id)
+                .unwrap()
+                .unwrap()
+                .review_result
+                .is_none());
+        }
+        // The main branch can advance while the review runs.
+        fs::write(root.join("main-new"), "main\n").unwrap();
+        git::commit_all(&root, "advance main").unwrap();
+        restore_review_worktree_at(&agent, &commit, &root).unwrap();
+        assert_eq!(
+            git::current_branch(&reviewer).as_deref(),
+            Some("agent/claude-1")
+        );
+        assert_eq!(git::head(&reviewer).unwrap(), git::head(&root).unwrap());
+        assert!(git::is_clean(&reviewer).unwrap());
+        assert!(git::is_merged_into_head(&root, "agent/claude-1"));
+        let branch_head = git::head(&reviewer).unwrap();
+        fs::write(
+            reviewer.join("app"),
+            "branch changes must survive a report retry",
+        )
+        .unwrap();
+        assert!(review_is_unchanged(&agent, &task)
+            .unwrap_err()
+            .to_string()
+            .contains("no branch was reset"));
+        assert_eq!(git::head(&reviewer).unwrap(), branch_head);
+        assert_eq!(
+            fs::read_to_string(reviewer.join("app")).unwrap(),
+            "branch changes must survive a report retry"
+        );
+        assert_eq!(fs::read(&index_path).unwrap(), index);
+        assert_eq!(
+            fs::read_to_string(implementation.join("app")).unwrap(),
+            "unstaged\n"
+        );
+        assert!(implementation.join("new").exists());
+    }
 
     fn budget_task(age: &str) -> (tempfile::TempDir, db::Db, db::Task) {
         let dir = tempfile::tempdir().unwrap();

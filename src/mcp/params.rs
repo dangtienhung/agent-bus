@@ -1,4 +1,5 @@
 pub use crate::core::acceptance::Criterion;
+pub use crate::core::reviews::ReportReview;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -303,3 +304,24 @@ pub const WAIT_FOR_TASKS_DESCRIPTION: &str =
     something is already waiting. Call again after a timeout. The short default \
     timeout lets you see messages the user typed while you were waiting: handle \
     them before waiting again.";
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RequestReview {
+    #[schemars(range(min = -9007199254740991_i64, max = 9007199254740991_i64))]
+    pub task_id: i64,
+    #[serde(default)]
+    #[schemars(with = "String")]
+    pub focus: Option<String>,
+    #[serde(default)]
+    #[schemars(with = "String")]
+    pub agent: Option<String>,
+    #[serde(default)]
+    #[schemars(with = "String")]
+    pub worker: Option<String>,
+}
+
+pub const REQUEST_REVIEW_DESCRIPTION: &str =
+    "Ask another worker to review a done implementation task's exact snapshot without editing it. Defaults to roles.reviewer, then the opposite agent kind. The lead still decides whether to approve or request changes.";
+
+pub const REPORT_REVIEW_DESCRIPTION: &str =
+    "Report your current read-only review task with a verdict, verified findings, and test evidence. Refuses and discards any edits to the reviewed snapshot. Use report_done for implementation tasks.";
