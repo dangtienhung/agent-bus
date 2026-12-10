@@ -1,4 +1,5 @@
 pub mod acceptance;
+pub mod adapters;
 pub mod config;
 pub mod context;
 pub mod db;

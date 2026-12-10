@@ -58,44 +58,7 @@ pub fn summarize(msgs: &[Message], for_lead: bool) -> String {
 
 pub async fn deliver(name: &str) -> anyhow::Result<bool> {
     let c = ctx()?;
-    let claim = {
-        let db = c.db();
-        let transaction = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
-        let claim = (|| -> anyhow::Result<Option<(String, String)>> {
-            let Some(agent) = get_agent(&transaction, name)? else {
-                return Ok(None);
-            };
-            if !matches!(agent.status, AgentStatus::Idle | AgentStatus::Busy) {
-                return Ok(None);
-            }
-            let steer = agent.status == AgentStatus::Busy;
-            if steer && (agent.role == "lead" || !c.steer_workers) {
-                return Ok(None);
-            }
-            let mut messages = undelivered(&transaction, name)?;
-            if steer {
-                messages.retain(|m| STEER_KINDS.contains(&m.kind.as_str()));
-            }
-            if messages.is_empty() {
-                return Ok(None);
-            }
-            if !c.tmux.pane_alive(agent.pane_id.as_deref()) {
-                set_agent_status(&transaction, name, AgentStatus::Stopped)?;
-                return Ok(None);
-            }
-            set_agent_status(&transaction, name, AgentStatus::Busy)?;
-            mark_delivered(
-                &transaction,
-                &messages.iter().map(|m| m.id).collect::<Vec<_>>(),
-            )?;
-            Ok(Some((
-                agent.pane_id.unwrap_or_default(),
-                summarize(&messages, agent.role == "lead"),
-            )))
-        })()?;
-        transaction.commit()?;
-        claim
-    };
+    let claim = claim_delivery(&c.db(), &c.tmux, name, c.steer_workers)?;
     let Some((pane, text)) = claim else {
         return Ok(false);
     };
@@ -103,9 +66,87 @@ pub async fn deliver(name: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+fn claim_delivery(
+    db: &crate::core::db::Db,
+    tmux: &crate::infra::tmux::Tmux,
+    name: &str,
+    steer_workers: bool,
+) -> anyhow::Result<Option<(String, String)>> {
+    let transaction = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let claim = (|| -> anyhow::Result<Option<(String, String)>> {
+        let Some(agent) = get_agent(&transaction, name)? else {
+            return Ok(None);
+        };
+        if !matches!(agent.status, AgentStatus::Idle | AgentStatus::Busy) {
+            return Ok(None);
+        }
+        let steer = agent.status == AgentStatus::Busy;
+        if steer
+            && (agent.role == "lead" || agent.kind.as_deref() == Some("claude") || !steer_workers)
+        {
+            return Ok(None);
+        }
+        let mut messages = undelivered(&transaction, name)?;
+        if steer {
+            messages.retain(|m| STEER_KINDS.contains(&m.kind.as_str()));
+        }
+        if messages.is_empty() {
+            return Ok(None);
+        }
+        if !tmux.pane_alive(agent.pane_id.as_deref()) {
+            set_agent_status(&transaction, name, AgentStatus::Stopped)?;
+            return Ok(None);
+        }
+        set_agent_status(&transaction, name, AgentStatus::Busy)?;
+        mark_delivered(
+            &transaction,
+            &messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        )?;
+        Ok(Some((
+            agent.pane_id.unwrap_or_default(),
+            summarize(&messages, agent.role == "lead"),
+        )))
+    })()?;
+    transaction.commit()?;
+    Ok(claim)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn busy_claude_workers_leave_messages_for_the_stop_hook() {
+        use crate::core::db::{self, NewMessage};
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_db(dir.path()).unwrap();
+        db.execute("INSERT INTO agents(name, role, kind, status, pane_id) VALUES('claude-1', 'worker', 'claude', 'busy', '%missing')", []).unwrap();
+        let tmux = crate::infra::tmux::Tmux::new(None, "missing-tmux-binary".into());
+        for kind in STEER_KINDS {
+            db::post_message(
+                &db,
+                &NewMessage {
+                    from: LEAD,
+                    to: "claude-1",
+                    kind,
+                    task_id: None,
+                    body: "Wait for the Stop hook",
+                },
+            )
+            .unwrap();
+        }
+        assert!(claim_delivery(&db, &tmux, "claude-1", true)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            undelivered(&db, "claude-1").unwrap().len(),
+            STEER_KINDS.len()
+        );
+        assert_eq!(
+            get_agent(&db, "claude-1").unwrap().unwrap().status,
+            AgentStatus::Busy
+        );
+    }
+
     fn message(kind: &str) -> Message {
         Message {
             id: 1,

@@ -86,6 +86,12 @@ pub const CANCEL_TASK_DESCRIPTION: &str =
 pub struct DelegateTask {
     #[serde(default)]
     #[schemars(
+        description = "Worker agent for this task: codex (default) or claude. Reuses an idle worker of that kind or starts a new one.",
+        with = "String"
+    )]
+    pub agent: Option<String>,
+    #[serde(default)]
+    #[schemars(
         description = "Checkable acceptance criteria: strings or objects {text, cmd?}. Commands run in the worker's worktree at report_done and approve_task. Include at least one about what must NOT happen. Shown to the worker and again in get_task_diff.",
         with = "Vec<Criterion>"
     )]

@@ -88,6 +88,7 @@ pub const TASK_NOTICE_KINDS: &[&str] = &[
 
 #[derive(Debug, Clone)]
 pub struct Agent {
+    pub kind: Option<String>,
     pub name: String,
     pub role: String,
     pub pane_id: Option<String>,
@@ -173,6 +174,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agents (
   name TEXT PRIMARY KEY,
   role TEXT NOT NULL,
+  kind TEXT,
   pane_id TEXT,
   worktree TEXT,
   branch TEXT,
@@ -216,6 +218,7 @@ const COLUMNS_ADDED: &[(&str, &str, &str)] = &[
     ("tasks", "review_tree", "TEXT"),
     ("agents", "launched_at", "TEXT"),
     ("tasks", "acceptance", "TEXT"),
+    ("agents", "kind", "TEXT"),
 ];
 
 /// $AGENT_BUS_DIR or the error "AGENT_BUS_DIR is not set. Start agents through `agent-bus up`."
@@ -531,6 +534,7 @@ fn message_transaction(db: &Db, action: impl FnOnce() -> anyhow::Result<()>) -> 
 
 fn agent_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
     Ok(Agent {
+        kind: row.get("kind")?,
         name: row.get("name")?,
         role: row.get("role")?,
         pane_id: row.get("pane_id")?,
@@ -593,6 +597,37 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn migrate_adds_worker_kind_and_preserves_legacy_codex() {
+        use crate::core::adapters::AgentKind;
+        let dir = tempfile::tempdir().unwrap();
+        let old = Connection::open(dir.path().join("bus.db")).unwrap();
+        old.execute_batch(&SCHEMA.replace("  kind TEXT,\n", ""))
+            .unwrap();
+        old.execute(
+            "INSERT INTO agents(name, role) VALUES('codex-1', 'worker')",
+            [],
+        )
+        .unwrap();
+        drop(old);
+        let db = open_db(dir.path()).unwrap();
+        let legacy = get_agent(&db, "codex-1").unwrap().unwrap();
+        assert!(legacy.kind.is_none());
+        assert!(AgentKind::Codex.matches(&legacy));
+        assert!(!AgentKind::Claude.matches(&legacy));
+        db.execute(
+            "INSERT INTO agents(name, role, kind) VALUES('claude-1', 'worker', 'claude')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let db = open_db(dir.path()).unwrap();
+        let claude = get_agent(&db, "claude-1").unwrap().unwrap();
+        assert_eq!(claude.kind.as_deref(), Some("claude"));
+        assert!(AgentKind::Claude.matches(&claude));
+        assert!(get_agent(&db, "codex-1").unwrap().unwrap().kind.is_none());
+    }
+
     #[test]
     fn acceptance_migrates_and_stores_json_or_null() {
         let dir = tempfile::tempdir().unwrap();

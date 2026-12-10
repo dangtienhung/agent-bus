@@ -343,6 +343,7 @@ pub(super) fn start_session(args: &[String], run: Option<RunConfig>) -> anyhow::
         ("cli", cli.clone()),
         ("tmux_bin", tmux_bin.clone()),
         ("codex_bin", codex_bin),
+        ("claude_bin", claude_bin.clone()),
         (
             "codex_args",
             std::env::var("AGENT_BUS_CODEX_ARGS").unwrap_or_else(|_| {
