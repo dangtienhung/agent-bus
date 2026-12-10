@@ -11,7 +11,7 @@ goal / issue / SPEC.md
   → plan (tasks with checkable acceptance criteria)
   → delegate in parallel (workers in their own worktrees)
   → workers verify (project check + evidence)        ← done in 0.2.0
-  → independent read-only review
+  → independent read-only review                     ← done in Unreleased
   → merge gate (merge locally, or one pull request per run)
   → lessons, decision log, cost                       ← decision log done in 0.2.0
   → stop: all criteria met | budget exhausted | a person is needed
@@ -57,15 +57,19 @@ Implemented in Unreleased:
 - `up` and `run` load `agent-bus.toml` from the git root with CLI > environment > file > default
   precedence. Session limits, checks, budgets, layout, permissions and agent binaries/worker arguments
   configure new sessions. `roles.implementer` sets `delegate_task`'s default worker kind;
-  `roles.reviewer` is saved but not used yet. Removed overrides reset to defaults. Resume retains its
-  existing session-flag restoration and run budget/start time; binaries, worker arguments and roles
+  `roles.reviewer` selects review workers when `agent` and `worker` are omitted. Removed overrides
+  reset to defaults. Resume retains its existing session-flag restoration and run budget/start time; binaries, worker arguments and roles
   resolve afresh from environment > file > default. `agent-bus config check`
   validates and prints explicit settings without starting agents or modifying the bus database.
+- `request_review` launches a real read-only reviewer on an exact detached snapshot, using
+  `agent` > named worker's kind > `roles.reviewer` > the opposite kind of the implementer.
+  `report_review` stores structured findings, logs verdict/counts and restores the reviewer's branch.
+  `get_task_diff` shows the latest open/completed reviews and stale-snapshot notes; the lead verifies
+  findings and makes the final decision on the implementation task.
 
 Remaining:
 
-- Use `roles.reviewer` to choose review workers, and add planning/testing role selection.
-- Launch a real read-only reviewer worker, so the lead no longer grades work alone.
+- Add planning/testing role selection.
 - Add more agent kinds, such as Gemini.
 
 ## Phase 3: measurement

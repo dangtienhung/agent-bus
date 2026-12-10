@@ -168,74 +168,79 @@ fn default_worker_kind(implementer: Option<&str>) -> AgentKind {
         .unwrap_or(AgentKind::Codex)
 }
 
+fn review_brief(
+    task: &Task,
+    amendments: &[Message],
+    focus: Option<&str>,
+) -> anyhow::Result<String> {
+    let criteria = crate::core::acceptance::parse(task.acceptance.as_deref())?;
+    let updates = amendments
+        .iter()
+        .map(|m| m.body.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(format!(
+        "Review task #{}: {}\n\nImplementation brief:\n{}\n\nAmendments:\n{}{}\n\nImplementer summary and verification:\n{}\n\nFocus:\n{}\n\n\
+        The worktree is checked out at the exact change under review. `git diff HEAD^` shows the change; \
+        `git diff HEAD^ --stat` lists its files. Read the code and run the project's tests/check. \
+        Do NOT modify, create or delete tracked or untracked files; build output in ignored directories is fine. \
+        Verify every finding against the code before reporting. End with report_review (verdict, summary, findings, verification). \
+        The lead makes the final approval decision.",
+        task.id, task.title, task.brief, if updates.is_empty() { "(none)" } else { &updates },
+        acceptance_section("Acceptance criteria", &criteria), task.summary.as_deref().unwrap_or("(none)"),
+        focus.unwrap_or("Review correctness, regressions, and acceptance criteria.")
+    ))
+}
+
+async fn assign_worker(agent_name: &str, id: i64, title: &str, launch: &str) -> anyhow::Result<()> {
+    let c = ctx()?;
+    if !launch.is_empty() {
+        let agent = get_agent(&c.db(), agent_name)?
+            .ok_or_else(|| anyhow::anyhow!("No worker named '{agent_name}'."))?;
+        if let Err(error) = launch_worker(&agent) {
+            stop_worker(agent_name, launch == " (new worker)")?;
+            if launch == " (new worker)" {
+                crate::core::adapters::remove_launch_files(&c.dir, agent_name)?;
+            }
+            return Err(error);
+        }
+    } else {
+        post_message(
+            &c.db(),
+            &NewMessage {
+                from: LEAD,
+                to: agent_name,
+                kind: "task_assigned",
+                task_id: Some(id),
+                body: title,
+            },
+        )?;
+        deliver(agent_name).await?;
+    }
+    Ok(())
+}
+
 #[tool_router(router = lead_router, vis = "pub(super)")]
 impl BusServer {
     #[tool(description = DELEGATE_TASK_DESCRIPTION)]
     async fn delegate_task(&self, Parameters(a): Parameters<DelegateTask>) -> CallToolResult {
         safe(async {
-            let requested_kind = a.agent.as_deref().filter(|s| !s.is_empty())
-                .map(AgentKind::parse).transpose()?;
+            let requested_kind = a
+                .agent
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(AgentKind::parse)
+                .transpose()?;
             let c = ctx()?;
             let kind = match requested_kind {
                 Some(kind) => kind,
-                None if a.worker.as_deref().is_none_or(str::is_empty) =>
-                    default_worker_kind(get_meta(&c.db(), "role_implementer")?.as_deref()),
+                None if a.worker.as_deref().is_none_or(str::is_empty) => {
+                    default_worker_kind(get_meta(&c.db(), "role_implementer")?.as_deref())
+                }
                 None => AgentKind::Codex,
             };
             let (agent_name, base, launch) =
-                if let Some(worker) = a.worker.as_ref().filter(|s| !s.is_empty()) {
-                    let agent = get_agent(&c.db(), worker)?
-                        .ok_or_else(|| anyhow::anyhow!("No worker named '{worker}'."))?;
-                    anyhow::ensure!(
-                        requested_kind.is_none_or(|kind| kind.matches(&agent)),
-                        "Worker {worker} is not a {} worker.",
-                        kind.as_str()
-                    );
-                    let reuse = reusable(&agent);
-                    if !reuse.ok {
-                        return Ok(fail(format!(
-                            "Cannot assign to {worker}: {}.",
-                            reuse.why.as_deref().unwrap_or("undefined")
-                        )));
-                    }
-                    let base = refresh_worktree(&agent)?;
-                    (agent.name, base, "")
-                } else if let Some(idle) = active_workers()?
-                    .into_iter()
-                    .find(|a| kind.matches(a) && reusable(a).ok)
-                {
-                    let base = refresh_worktree(&idle)?;
-                    (idle.name, base, "")
-                } else {
-                    let workers = active_workers()?;
-                    if workers.len() >= c.max_workers as usize {
-                        let idle = workers.iter().filter(|a| !kind.matches(a) && reusable(a).ok).collect::<Vec<_>>();
-                        if let Some(other) = idle.first() {
-                            let other_kind = other.kind.as_deref().unwrap_or("codex");
-                            let names = idle.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
-                            return Ok(fail(format!(
-                                "All {} worker slots are used (idle {other_kind} workers: {names}). Stop one with stop_worker to start a {} worker, or delegate with agent \"{other_kind}\".",
-                                c.max_workers, kind.as_str()
-                            )));
-                        }
-                        return Ok(fail(format!(
-                            "All {} workers are busy. Wait (wait_for_tasks) or stop a worker.",
-                            c.max_workers
-                        )));
-                    }
-                    let mut stopped = list_agents(&c.db())?;
-                    stopped.sort_by_key(|a| worker_number(&a.name));
-                    if let Some(agent) = stopped
-                        .into_iter()
-                        .find(|a| kind.matches(a) && revivable(a))
-                    {
-                        let base = refresh_worktree(&agent)?;
-                        (agent.name, base, " (restarted worker)")
-                    } else {
-                        let (agent, base) = prepare_worker(kind)?;
-                        (agent.name, base, " (new worker)")
-                    }
-                };
+                select_worker(kind, requested_kind, a.worker.as_ref(), None)?;
             let brief = format!(
                 "{}{}",
                 a.brief,
@@ -259,29 +264,7 @@ impl BusServer {
                 set_current_task(&db, &agent_name, Some(id))?;
                 id
             };
-            if !launch.is_empty() {
-                let agent = get_agent(&c.db(), &agent_name)?
-                    .ok_or_else(|| anyhow::anyhow!("No worker named '{agent_name}'."))?;
-                if let Err(error) = launch_worker(&agent) {
-                    stop_worker(&agent_name, launch == " (new worker)")?;
-                    if launch == " (new worker)" {
-                        crate::core::adapters::remove_launch_files(&c.dir, &agent_name)?;
-                    }
-                    return Err(error);
-                }
-            } else {
-                post_message(
-                    &c.db(),
-                    &NewMessage {
-                        from: LEAD,
-                        to: &agent_name,
-                        kind: "task_assigned",
-                        task_id: Some(id),
-                        body: &a.title,
-                    },
-                )?;
-                deliver(&agent_name).await?;
-            }
+            assign_worker(&agent_name, id, &a.title, launch).await?;
             let agent = get_agent(&c.db(), &agent_name)?
                 .ok_or_else(|| anyhow::anyhow!("No worker named '{agent_name}'."))?;
             Ok(text(format!(
@@ -295,6 +278,64 @@ impl BusServer {
             )))
         })
         .await
+    }
+
+    #[tool(description = REQUEST_REVIEW_DESCRIPTION)]
+    async fn request_review(&self, Parameters(a): Parameters<RequestReview>) -> CallToolResult {
+        safe(async {
+            let c = ctx()?;
+            let task = require_task(a.task_id)?;
+            crate::core::reviews::require_reviewable(&c.db(), &task, a.worker.as_deref())?;
+            let implementer = get_agent(&c.db(), &task.worker)?
+                .ok_or_else(|| anyhow::anyhow!("No worker named '{}'.", task.worker))?;
+            let requested_kind = a.agent.as_deref().filter(|s| !s.is_empty()).map(AgentKind::parse).transpose()?;
+            let kind = match requested_kind {
+                Some(kind) => kind,
+                None if a.worker.as_deref().is_some_and(|s| !s.is_empty()) => {
+                    let worker = get_agent(&c.db(), a.worker.as_deref().unwrap())?
+                        .ok_or_else(|| anyhow::anyhow!("No worker named '{}'.", a.worker.as_deref().unwrap()))?;
+                    AgentKind::parse(worker.kind.as_deref().unwrap_or("codex"))?
+                }
+                None => crate::core::reviews::reviewer_kind(
+                    None, get_meta(&c.db(), "role_reviewer")?.as_deref(),
+                    AgentKind::parse(implementer.kind.as_deref().unwrap_or("codex"))?
+                )?,
+            };
+            let worktree = crate::core::adapters::worktree(&implementer)?;
+            let tree = snapshot_tree(worktree)?;
+            let commit = review_commit(worktree, &tree, &task.base_commit)?;
+            let amendments = task_messages(&c.db(), &task.worker, "task_amended", task.id)?;
+            let brief = review_brief(&task, &amendments, a.focus.as_deref())?;
+            let title = format!("Review of task #{}: {}", task.id, task.title);
+            let (name, _, launch) = select_worker(kind, requested_kind, a.worker.as_ref(), Some(&task.worker))?;
+            let reviewer = get_agent(&c.db(), &name)?.ok_or_else(|| anyhow::anyhow!("No worker named '{name}'."))?;
+            prepare_review_worktree(&reviewer, &commit)?;
+            let created = (|| -> anyhow::Result<i64> {
+                let mut db = c.db();
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let current = get_task(&tx, task.id)?.ok_or_else(|| anyhow::anyhow!("No task #{}.", task.id))?;
+                crate::core::reviews::require_reviewable(&tx, &current, Some(&name))?;
+                let id = create_task(&tx, &NewTask { title: &title, brief: &brief, acceptance: None, worker: &name, base: &commit })?;
+                update_task(&tx, id, &TaskUpdate { kind: Some("review".into()), review_of: Some(task.id), reviewed_tree: Some(tree), ..Default::default() })?;
+                set_current_task(&tx, &name, Some(id))?;
+                tx.commit()?;
+                Ok(id)
+            })();
+            let id = match created {
+                Ok(id) => id,
+                Err(error) => {
+                    restore_review_worktree(&reviewer, &commit)?;
+                    if !launch.is_empty() { stop_worker(&name, launch == " (new worker)")?; }
+                    if launch == " (new worker)" {
+                        crate::core::adapters::remove_launch_files(&c.dir, &name)?;
+                    }
+                    return Err(error);
+                }
+            };
+            assign_worker(&name, id, &title, launch).await?;
+            Ok(text(format!("Review task #{id} of task #{} assigned to {name}{launch}. Worktree {}, snapshot {}. Use wait_for_tasks to wait for the result.",
+                task.id, nullable(reviewer.worktree.as_deref()), short(&commit))))
+        }).await
     }
 
     #[tool(description = FINISH_RUN_DESCRIPTION)]
@@ -342,13 +383,18 @@ impl BusServer {
                             .flatten()
                             .collect::<Vec<_>>()
                     } else {
-                        list_tasks(
-                            &db,
-                            &TaskQuery {
-                                statuses: OPEN_TASK_STATUSES,
-                                ..Default::default()
-                            },
-                        )?
+                        let mut tasks = list_tasks(&db, &TaskQuery::default())?;
+                        let done = tasks
+                            .iter()
+                            .filter(|t| t.status == TaskStatus::Done)
+                            .map(|t| t.id)
+                            .collect::<Vec<_>>();
+                        tasks.retain(|t| {
+                            OPEN_TASK_STATUSES.contains(&t.status)
+                                || (t.status == TaskStatus::Reviewed
+                                    && t.review_of.is_some_and(|id| done.contains(&id)))
+                        });
+                        tasks
                     }
                 };
                 let mut in_flight = 0;
@@ -437,10 +483,11 @@ impl BusServer {
             );
             let others = overlap_tasks(&c.db(), t.id)?;
             let overlaps = overlap_warnings(others, &d.files);
+            let independent = crate::core::reviews::section(&task_reviews(&c.db(), t.id)?, &tree)?;
             let head = format!(
                 "Task #{} \"{}\": worker {}, status {}, round {}\nWorktree (read files / run \
                 tests here): {}\nComparing: {}\n{}{}\n\nWorker summary:\n{}\n\nChanged files \
-                ({}):\n{}{}",
+                ({}):\n{}{}{}",
                 t.id,
                 t.title,
                 t.worker,
@@ -457,7 +504,8 @@ impl BusServer {
                 } else {
                     &d.stat
                 },
-                overlaps
+                overlaps,
+                independent
             );
             if a.files.as_ref().is_none_or(|files| files.is_empty())
                 && d.total_chars > INLINE_DIFF_CHARS
@@ -498,6 +546,7 @@ impl BusServer {
         safe(async {
             let c = ctx()?;
             let t = require_task(a.task_id)?;
+            crate::core::reviews::require_lead_implementation_task(&t)?;
             if ![TaskStatus::Done, TaskStatus::Blocked].contains(&t.status) {
                 return Ok(fail(format!(
                     "Task #{} is {}; changes can only be requested on a done or blocked task.",
@@ -638,6 +687,7 @@ impl BusServer {
         safe(async {
             let c = ctx()?;
             let t = require_task(a.task_id)?;
+            crate::core::reviews::require_lead_implementation_task(&t)?;
             if t.status != TaskStatus::Done {
                 return Ok(fail(format!(
                     "Task #{} is {}; only a done task can be approved.",
@@ -864,6 +914,7 @@ impl BusServer {
         safe(async {
             let c = ctx()?;
             let t = require_task(a.task_id)?;
+            crate::core::reviews::require_lead_implementation_task(&t)?;
             if t.status == TaskStatus::Done {
                 return Ok(fail(format!(
                     "Task #{} is already done: put the change in request_changes instead.",
@@ -910,9 +961,9 @@ impl BusServer {
     #[tool(description = CANCEL_TASK_DESCRIPTION)]
     async fn cancel_task(&self, Parameters(a): Parameters<CancelTask>) -> CallToolResult {
         safe(async {
-            Ok(text(
-                cancel_task(&require_task(a.task_id)?, &a.reason).await?,
-            ))
+            let task = require_task(a.task_id)?;
+            let result = cancel_task(&task, &a.reason).await?;
+            Ok(text(result))
         })
         .await
     }
@@ -998,6 +1049,7 @@ fn wait_report(tasks: &[Task], inbox: &[Message], timeout_sec: i64) -> String {
         .filter(|t| {
             (t.status == TaskStatus::Done && !fresh(t, "task_done"))
                 || (t.status == TaskStatus::Blocked && !fresh(t, "task_blocked"))
+                || (t.status == TaskStatus::Reviewed && !fresh(t, "review_done"))
         })
         .map(|t| format!("#{} ({})", t.id, t.status.as_str()))
         .collect::<Vec<_>>();
@@ -1184,6 +1236,10 @@ mod tests {
     #[test]
     fn wait_formats_only_fresh_events_as_new() {
         let mut t = Task {
+            kind: None,
+            review_of: None,
+            reviewed_tree: None,
+            review_result: None,
             acceptance: None,
             id: 1,
             title: "Example".into(),

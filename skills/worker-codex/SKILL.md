@@ -78,8 +78,9 @@ Keep titles short. Never put secrets (tokens, passwords, .env values) in a brief
   timeouts do not block review, and the check runs again at approval.
 - Check correctness, edge cases, error handling, security, consistency, tests and stray files; inspect overlap warnings.
 - For a non-trivial diff (roughly >150 changed lines, or security/concurrency/data-migration code), get an independent
-  read-only review before approval (fresh subagent or `/code-review`). Give it the diff and acceptance criteria,
-  not your conclusion; verify every finding before acting on it.
+  read-only review before approval: prefer `request_review` when a worker slot is free (opposite kind by default),
+  or a fresh subagent given the diff and acceptance criteria, not your conclusion. Verify every finding before
+  acting; call `request_changes` / `approve_task` on the implementation task, never the review task.
 - Problems: `request_changes` with concrete, numbered feedback. Never fix the worker's files yourself.
 - "Merge check" reports a conflict: `request_changes` with `update_base: true` (uses no review round).
 - All good: `approve_task` with a short `rationale` naming the criteria checked. Decisions are logged in

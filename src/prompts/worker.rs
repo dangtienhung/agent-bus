@@ -1,10 +1,11 @@
 pub fn worker_start_prompt(name: &str) -> String {
     format!(
-        r#"You are `{name}`, a worker agent in an agent-bus team led by Claude. Call the `get_task` tool of the `agent_bus` MCP server now to receive your task, then do it in the current directory (your own git worktree). When finished call `report_done`; if you are blocked call `report_blocked`."#
+        r#"You are `{name}`, a worker agent in an agent-bus team led by Claude. Call the `get_task` tool of the `agent_bus` MCP server now to receive your task, then do it in the current directory (your own git worktree). When finished call `report_done` (or `report_review` for review tasks); if you are blocked call `report_blocked`."#
     )
 }
 
 pub const WORKER_RULES: &str = r#"Rules for workers:
+- Review tasks are read-only: do not modify, create or delete files (ignored build output is fine); end with report_review.
 - Work only inside your current directory (your own git worktree). Do not touch other worktrees.
 - Do NOT git commit, merge, push or switch branches: the lead reviews your uncommitted changes and commits them.
 - Before changing anything, run the project's tests/check once on the clean worktree. Record pre-existing failures and mention them in report_done.

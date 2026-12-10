@@ -19,6 +19,7 @@ pub enum TaskStatus {
     Approved,
     Merged,
     Cancelled,
+    Reviewed,
 }
 
 impl AgentStatus {
@@ -50,6 +51,7 @@ impl TaskStatus {
             Self::Approved => "approved",
             Self::Merged => "merged",
             Self::Cancelled => "cancelled",
+            Self::Reviewed => "reviewed",
         }
     }
     pub fn parse(s: &str) -> anyhow::Result<Self> {
@@ -62,6 +64,7 @@ impl TaskStatus {
             "approved" => Ok(Self::Approved),
             "merged" => Ok(Self::Merged),
             "cancelled" => Ok(Self::Cancelled),
+            "reviewed" => Ok(Self::Reviewed),
             _ => anyhow::bail!("Invalid TaskStatus '{s}'."),
         }
     }
@@ -103,6 +106,10 @@ pub struct Agent {
 }
 #[derive(Debug, Clone)]
 pub struct Task {
+    pub kind: Option<String>,
+    pub review_of: Option<i64>,
+    pub reviewed_tree: Option<String>,
+    pub review_result: Option<String>,
     pub acceptance: Option<String>,
     pub id: i64,
     pub title: String,
@@ -147,6 +154,10 @@ pub struct NewTask<'a> {
 /// Only the fields that are Some are written (plus updated_at). Option<Option<_>> writes NULL with Some(None).
 #[derive(Default)]
 pub struct TaskUpdate {
+    pub kind: Option<String>,
+    pub review_of: Option<i64>,
+    pub reviewed_tree: Option<String>,
+    pub review_result: Option<String>,
     pub status: Option<TaskStatus>,
     pub base_commit: Option<String>,
     pub summary: Option<Option<String>>,
@@ -197,6 +208,10 @@ CREATE TABLE IF NOT EXISTS tasks (
   review_round INTEGER NOT NULL DEFAULT 0,
   stall_nudges INTEGER NOT NULL DEFAULT 0,
   review_tree TEXT,
+  kind TEXT,
+  review_of INTEGER,
+  reviewed_tree TEXT,
+  review_result TEXT,
   acceptance TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -219,6 +234,10 @@ const COLUMNS_ADDED: &[(&str, &str, &str)] = &[
     ("agents", "launched_at", "TEXT"),
     ("tasks", "acceptance", "TEXT"),
     ("agents", "kind", "TEXT"),
+    ("tasks", "kind", "TEXT"),
+    ("tasks", "review_of", "INTEGER"),
+    ("tasks", "reviewed_tree", "TEXT"),
+    ("tasks", "review_result", "TEXT"),
 ];
 
 /// $AGENT_BUS_DIR or the error "AGENT_BUS_DIR is not set. Start agents through `agent-bus up`."
@@ -331,6 +350,13 @@ pub fn list_tasks(db: &Db, q: &TaskQuery) -> anyhow::Result<Vec<Task>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
+pub fn task_reviews(db: &Db, task_id: i64) -> anyhow::Result<Vec<Task>> {
+    Ok(db
+        .prepare("SELECT * FROM tasks WHERE kind = 'review' AND review_of = ? ORDER BY id DESC")?
+        .query_map([task_id], task_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 pub fn create_task(db: &Db, t: &NewTask) -> anyhow::Result<i64> {
     let acceptance = t
         .acceptance
@@ -342,6 +368,18 @@ pub fn create_task(db: &Db, t: &NewTask) -> anyhow::Result<i64> {
 }
 pub fn update_task(db: &Db, id: i64, u: &TaskUpdate) -> anyhow::Result<()> {
     let mut fields: Vec<(&str, Value)> = Vec::new();
+    for (name, value) in [
+        ("kind", &u.kind),
+        ("reviewed_tree", &u.reviewed_tree),
+        ("review_result", &u.review_result),
+    ] {
+        if let Some(value) = value {
+            fields.push((name, value.clone().into()));
+        }
+    }
+    if let Some(value) = u.review_of {
+        fields.push(("review_of", value.into()));
+    }
     if let Some(v) = u.status {
         fields.push(("status", v.as_str().to_owned().into()));
     }
@@ -596,6 +634,10 @@ fn agent_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
 
 fn task_row(row: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
+        kind: row.get("kind")?,
+        review_of: row.get("review_of")?,
+        reviewed_tree: row.get("reviewed_tree")?,
+        review_result: row.get("review_result")?,
         acceptance: row.get("acceptance")?,
         id: row.get("id")?,
         title: row.get("title")?,
@@ -933,6 +975,36 @@ mod tests {
         drop(old);
         let db = open_db(dir.path()).unwrap();
         assert!(get_task(&db, 1).unwrap().unwrap().review_tree.is_none());
+        let old_task = get_task(&db, 1).unwrap().unwrap();
+        assert!(
+            old_task.kind.is_none()
+                && old_task.review_of.is_none()
+                && old_task.reviewed_tree.is_none()
+                && old_task.review_result.is_none()
+        );
+        update_task(
+            &db,
+            1,
+            &TaskUpdate {
+                kind: Some("review".into()),
+                review_of: Some(42),
+                reviewed_tree: Some("snapshot".into()),
+                review_result: Some("{}".into()),
+                status: Some(TaskStatus::Reviewed),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        drop(db);
+        let db = open_db(dir.path()).unwrap();
+        let migrated = get_task(&db, 1).unwrap().unwrap();
+        assert_eq!(migrated.kind.as_deref(), Some("review"));
+        assert_eq!(migrated.review_of, Some(42));
+        assert_eq!(migrated.reviewed_tree.as_deref(), Some("snapshot"));
+        assert_eq!(migrated.review_result.as_deref(), Some("{}"));
+        assert_eq!(migrated.status, TaskStatus::Reviewed);
+        assert!(!OPEN_TASK_STATUSES.contains(&migrated.status));
+        assert!(!WORKING_TASK_STATUSES.contains(&migrated.status));
         let id = create_task(
             &db,
             &NewTask {

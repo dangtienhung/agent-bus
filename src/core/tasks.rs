@@ -8,24 +8,43 @@ use std::path::Path;
 
 pub async fn cancel_task(t: &Task, reason: &str) -> anyhow::Result<String> {
     let c = ctx()?;
-    if !OPEN_TASK_STATUSES.contains(&t.status) {
-        anyhow::bail!(
+    let (t, worker) = {
+        let mut db = c.db();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let t = db::get_task(&tx, t.id)?.ok_or_else(|| anyhow::anyhow!("No task #{}.", t.id))?;
+        anyhow::ensure!(
+            OPEN_TASK_STATUSES.contains(&t.status),
             "Task #{} is {}; only an open task can be cancelled.",
             t.id,
             t.status.as_str()
         );
-    }
-    let worker = {
-        let db = c.db();
+        let worker = db::get_agent(&tx, &t.worker)?;
+        if t.kind.as_deref() == Some("review") {
+            if let Some(worker) = &worker {
+                if worker
+                    .worktree
+                    .as_deref()
+                    .is_some_and(|wt| Path::new(wt).is_dir())
+                {
+                    crate::core::workers::restore_review_worktree(worker, &t.base_commit)?;
+                }
+            }
+        }
         db::update_task(
-            &db,
+            &tx,
             t.id,
             &TaskUpdate {
                 status: Some(TaskStatus::Cancelled),
                 ..Default::default()
             },
         )?;
-        db::get_agent(&db, &t.worker)?
+        if let Some(worker) = &worker {
+            if worker.current_task == Some(t.id) {
+                db::set_current_task(&tx, &worker.name, None)?;
+            }
+        }
+        tx.commit()?;
+        (t, worker)
     };
     let mut note = format!("Task #{} cancelled.", t.id);
     let Some(worker) = worker else {
@@ -33,12 +52,11 @@ pub async fn cancel_task(t: &Task, reason: &str) -> anyhow::Result<String> {
     };
     // The worktree belongs to whatever task the worker holds now: never discard another task's work.
     let holds = worker.current_task == Some(t.id);
-    if holds {
-        db::set_current_task(&c.db(), &worker.name, None)?;
-    }
     if let Some(wt) = worker.worktree.as_deref().filter(|wt| !wt.is_empty()) {
         if holds {
-            discard_changes(Path::new(wt), &t.base_commit)?;
+            if t.kind.as_deref() != Some("review") {
+                discard_changes(Path::new(wt), &t.base_commit)?;
+            }
             note.push_str(&format!(
                 " Discarded {}'s uncommitted changes.",
                 worker.name

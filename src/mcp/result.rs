@@ -119,6 +119,10 @@ mod tests {
     #[test]
     fn formatters_and_tool_errors() {
         let task = Task {
+            kind: None,
+            review_of: None,
+            reviewed_tree: None,
+            review_result: None,
             acceptance: None,
             id: 7,
             title: "Title".into(),

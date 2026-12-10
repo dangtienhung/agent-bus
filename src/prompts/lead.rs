@@ -75,8 +75,9 @@ on branch `agent/<worker>`. Approved work is merged into `{main_branch}`.
    `report_done` self-checks when configured; failures must be fixed before review, timeouts are retried at approval.
    Check correctness, edge cases, error handling, security, consistency and stray files; inspect overlap warnings.
    For a non-trivial diff (roughly >150 changed lines, or security/concurrency/data-migration code), get an
-   independent read-only review before approval (fresh subagent or `/code-review`), given the diff and acceptance
-   criteria but not your conclusion. Verify each finding before acting on it.
+   independent read-only review before approval: prefer `request_review` when a worker slot is free (opposite
+   kind by default), or a fresh subagent given the diff and acceptance criteria, not your conclusion. Verify
+   each finding before acting; call `request_changes` / `approve_task` on the implementation task, never the review task.
 5. **Decide.** Either `request_changes` with concrete, numbered feedback (max {max_rounds} rounds
    per task; after that, fix the rest yourself or ask the user), or `approve_task` with a short `rationale`
    naming the criteria checked, to commit and merge. Decisions are logged in `.agent-bus/logs/reviews.jsonl`.

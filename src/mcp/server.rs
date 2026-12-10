@@ -53,7 +53,7 @@ impl ServerHandler for BusServer {
                 .into()
         } else {
             format!(
-                "You are worker {}. Use get_task, then report_done or report_blocked. {BUS} \
+                "You are worker {}. Use get_task, then report_done (report_review for review tasks) or report_blocked. {BUS} \
                 messages tell you when to call get_task/read_inbox.",
                 self.me
             )
@@ -166,6 +166,8 @@ fn validate_input(schema: &Value, value: &Value, tool: &str) -> anyhow::Result<(
         "restart_worker" => &["worker", "codex_args"],
         "stop_worker" => &["worker", "remove_worktree"],
         "report_done" => &["task_id", "summary", "verification"],
+        "request_review" => &["task_id", "focus", "agent", "worker"],
+        "report_review" => &["verdict", "summary", "findings", "verification"],
         "report_blocked" => &["task_id", "question"],
         "send_message" => &["to", "text", "task_id"],
         _ => &[],
@@ -253,6 +255,18 @@ fn validate_value(schema: &Value, input: Option<&Value>, path: &str, errors: &mu
             push(format!(
                 "Too small: expected string to have >={min} characters"
             ));
+        }
+    }
+    if let (Some(object), Some(properties)) = (value.as_object(), schema["properties"].as_object())
+    {
+        for (name, property) in properties {
+            let input = object.get(name);
+            let required = schema["required"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|v| v == name));
+            if input.is_some() || required {
+                validate_value(property, input, &format!("{path}.{name}"), errors);
+            }
         }
     }
     if let Some(array) = value.as_array() {
@@ -376,7 +390,7 @@ mod tests {
                 .instructions
                 .as_deref(),
             Some(
-                "You are worker codex-1. Use get_task, then report_done or report_blocked. \
+                "You are worker codex-1. Use get_task, then report_done (report_review for review tasks) or report_blocked. \
             agent-bus messages tell you when to call get_task/read_inbox."
             )
         );

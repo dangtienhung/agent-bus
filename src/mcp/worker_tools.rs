@@ -38,7 +38,12 @@ impl BusServer {
                 mark_task_notices_read(&db, &self.me, t.id)?;
                 (count_unread(&db, &self.me, &UnreadFilter::default())?, task_messages(&db, &self.me, "task_amended", t.id)?)
             };
-            let mut parts = vec![format!("Task #{}: {}", t.id, t.title), format!("Worktree: {} (branch {})", nullable(a.worktree.as_deref()), nullable(a.branch.as_deref()))];
+            let location = if t.kind.as_deref() == Some("review") {
+                format!("Worktree: {} (detached at review snapshot {})", nullable(a.worktree.as_deref()), t.base_commit.chars().take(10).collect::<String>())
+            } else {
+                format!("Worktree: {} (branch {})", nullable(a.worktree.as_deref()), nullable(a.branch.as_deref()))
+            };
+            let mut parts = vec![format!("Task #{}: {}", t.id, t.title), location];
             if let Some(feedback) = t.feedback.as_ref().filter(|f| !f.is_empty()) {
                 // update_base sends feedback without a review round, so round 0 can carry feedback too.
                 let heading = if t.review_round > 0 { format!("Review feedback (round {})", t.review_round) } else { "Feedback from the lead".into() };
@@ -64,6 +69,7 @@ impl BusServer {
             let c = ctx()?;
             let t = require_task(a.task_id)?;
             if t.worker != self.me { return Ok(fail(format!("Task #{} is not yours.", a.task_id))); }
+            crate::core::reviews::require_implementation_task(&t)?;
             if !WORKING_TASK_STATUSES.contains(&t.status) { return Ok(fail(format!("Task #{} is {}.", a.task_id, t.status.as_str()))); }
             {
                 let db = c.db();
@@ -147,6 +153,49 @@ impl BusServer {
             deliver(LEAD).await?;
             Ok(text(format!("The lead has been told. Stop and wait: the lead will review and may send \
                 feedback through [agent-bus].{}", if checked.is_empty() { String::new() } else { format!("\n\n{checked}") })))
+        }).await
+    }
+
+    #[tool(description = REPORT_REVIEW_DESCRIPTION)]
+    async fn report_review(&self, Parameters(a): Parameters<ReportReview>) -> CallToolResult {
+        safe(async {
+            let c = ctx()?;
+            let (task, reviewer) = {
+                let mut db = c.db();
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let reviewer = get_agent(&tx, &self.me)?
+                    .ok_or_else(|| anyhow::anyhow!("Agent '{}' is not registered.", self.me))?;
+                let id = reviewer.current_task.ok_or_else(|| anyhow::anyhow!("You have no current review task."))?;
+                let task = get_task(&tx, id)?.ok_or_else(|| anyhow::anyhow!("No task #{id}."))?;
+                crate::core::reviews::require_review_task(&task, &self.me, reviewer.current_task)?;
+                if !crate::core::workers::review_is_unchanged(&reviewer, &task)? {
+                    return Ok(fail("Review not reported: you must not modify, create or delete files. Your changes were discarded back to the review snapshot. Verify your findings and call report_review again."));
+                }
+                update_task(&tx, task.id, &TaskUpdate {
+                    status: Some(TaskStatus::Reviewed), review_result: Some(serde_json::to_string(&a)?),
+                    summary: Some(Some(format!("{}\n\n## Verification\n{}", a.summary, a.verification))),
+                    ..Default::default()
+                })?;
+                set_current_task(&tx, &self.me, None)?;
+                set_agent_status(&tx, &self.me, AgentStatus::Idle)?;
+                tx.commit()?;
+                (task, reviewer)
+            };
+            let restore_note = match crate::core::workers::restore_review_worktree(&reviewer, &task.base_commit) {
+                Ok(()) => String::new(),
+                Err(error) => format!("\nReview saved, but restoring {}'s worktree failed: {error}. Check its worktree before reusing it.", self.me),
+            };
+            let log_note = match crate::core::reviews::append_independent(&c.dir, &task, &a) {
+                Ok(()) => String::new(),
+                Err(error) => format!("\nReview saved, but writing the review decision log failed: {error}."),
+            };
+            let [blocking, should_fix, nit] = a.counts();
+            let body = format!("[agent-bus] {} finished review #{} of task #{}: {} ({blocking} blocking, {should_fix} should_fix, {nit} nit){restore_note}{log_note}",
+                self.me, task.id, task.review_of.unwrap_or_default(), a.verdict.as_str());
+            post_message(&c.db(), &NewMessage { from: &self.me, to: LEAD, kind: "review_done", task_id: Some(task.id), body: &body })?;
+            deliver(LEAD).await?;
+            Ok(text(format!("The lead has been told. Your review is saved. {}{log_note} Stop and wait for the next task.",
+                if restore_note.is_empty() { "Your worktree is restored." } else { &restore_note })))
         }).await
     }
 

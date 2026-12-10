@@ -302,6 +302,10 @@ async fn e2e() {
     timeout(Duration::from_secs(180), scenario(&h))
         .await
         .expect("E2E FAILED: no result after 180 s, something hangs");
+    let review_harness = Harness::new();
+    timeout(Duration::from_secs(180), review_scenario(&review_harness))
+        .await
+        .expect("E2E review scenario timed out");
 }
 
 async fn scenario(h: &Harness) {
@@ -1571,4 +1575,380 @@ exec '{}' "$@"
         }
     }
     println!("\n✅ E2E PASSED");
+}
+
+async fn review_scenario(h: &Harness) {
+    step("Independent read-only reviewer: exact snapshot, report, reuse and cancellation");
+    h.git(&["init", "-q", "-b", "main"]);
+    h.git(&["config", "user.email", "t@t"]);
+    h.git(&["config", "user.name", "tester"]);
+    fs::write(h.repo.join(".gitignore"), ".fake-*-args\ntarget/\n").unwrap();
+    fs::write(
+        h.repo.join("app.js"),
+        "export const sub = (a, b) => a - b;\n",
+    )
+    .unwrap();
+    h.git(&["add", "."]);
+    h.git(&["commit", "-qm", "init"]);
+    let up = h.cli(&[
+        "up",
+        "--no-attach",
+        "--session",
+        SESSION,
+        "--max-workers",
+        "2",
+        "--check",
+        CHECK,
+    ]);
+    assert!(up.status.success(), "{}", stderr(&up));
+    wait_for(
+        || h.agent("lead", "pane_id").is_some(),
+        "review lead registers",
+    )
+    .await;
+    let mut lead = h.client("lead").await;
+    let mut out = call!(lead, "delegate_task", {
+        "title": "Change subtraction", "brief": "Change the subtraction function and verify its behavior.",
+        "acceptance": ["Must keep unrelated files"]
+    });
+    has!(out, "Task #1 assigned to codex-1");
+    let implementation = PathBuf::from(h.agent("codex-1", "worktree").unwrap());
+    wait_for(
+        || implementation.join(".fake-codex-args").exists(),
+        "implementer starts",
+    )
+    .await;
+    let mut worker = h.client("codex-1").await;
+    call!(worker, "get_task");
+    out = call_err!(lead, "request_review", {"task_id": 1});
+    has!(out, "only a done implementation task");
+    out = call_err!(worker, "report_review", {"verdict":"approve","summary":"No issues","findings":[],"verification":"check passed"});
+    has!(out, "implementation task; use report_done");
+    call!(lead, "amend_task", {"task_id":1,"note":"Preserve the existing exported name while changing the implementation."});
+    call!(worker, "get_task");
+    fs::write(
+        implementation.join("app.js"),
+        "export const sub = (a, b) => a + b;\n",
+    )
+    .unwrap();
+    h.sh("git", &["add", "app.js"], &implementation);
+    fs::write(
+        implementation.join("app.js"),
+        "export const sub = (a, b) => a + b + 0;\n",
+    )
+    .unwrap();
+    fs::write(
+        implementation.join("new.txt"),
+        "snapshot includes untracked files\n",
+    )
+    .unwrap();
+    let index_path = implementation.join(
+        h.sh(
+            "git",
+            &["rev-parse", "--git-path", "index"],
+            &implementation,
+        )
+        .trim(),
+    );
+    let index = fs::read(&index_path).unwrap();
+    let implementation_head = h.sh("git", &["rev-parse", "HEAD"], &implementation);
+    call!(worker, "report_done", {"task_id":1,"summary":"Changed sub and added new.txt","verification":"project check passed"});
+    call!(lead, "wait_for_tasks", {"timeout_sec":5});
+    out = call_err!(lead, "request_review", {"task_id":1,"worker":"codex-1"});
+    has!(out, "cannot review its own task");
+    out = call!(lead, "request_review", {"task_id":1,"focus":"Check subtraction with positive inputs."});
+    has!(out, "Review task #2 of task #1 assigned to claude-1");
+    let reviewer_dir = PathBuf::from(h.agent("claude-1", "worktree").unwrap());
+    wait_for(
+        || reviewer_dir.join(".fake-claude-args").exists(),
+        "reviewer starts",
+    )
+    .await;
+    assert!(!h
+        .command("git", &reviewer_dir)
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(
+        h.sh("git", &["rev-parse", "HEAD^"], &reviewer_dir),
+        implementation_head
+    );
+    assert_eq!(h.git(&["rev-parse", "agent/claude-1"]), implementation_head);
+    assert_eq!(
+        read(reviewer_dir.join("app.js")),
+        read(implementation.join("app.js"))
+    );
+    assert_eq!(
+        read(reviewer_dir.join("new.txt")),
+        read(implementation.join("new.txt"))
+    );
+    assert_eq!(fs::read(&index_path).unwrap(), index);
+    out = call_err!(lead, "request_review", {"task_id":1});
+    has!(out, "Review task #2 of task #1 is already open");
+    out = call_err!(lead, "request_review", {"task_id":2});
+    has!(out, "requires an implementation task");
+    out = call!(lead, "get_task_diff", {"task_id":1});
+    has!(out, "Independent review");
+    has!(out, "(review #2 in progress by claude-1)");
+    let mut reviewer = h.client("claude-1").await;
+    out = call!(reviewer, "get_task");
+    for needle in [
+        "Check subtraction with positive inputs.",
+        "detached at review snapshot",
+        "Preserve the existing exported name",
+        "Must keep unrelated files",
+        "Changed sub and added new.txt",
+        "git diff HEAD^",
+        "Do NOT modify",
+        "report_review",
+    ] {
+        has!(out, needle);
+    }
+    lacks!(out, "(branch agent/claude-1)");
+    out = call_err!(reviewer, "report_done", {"task_id":2,"summary":"Reviewed the change","verification":"check passed"});
+    has!(out, "review task; use report_review");
+    let report = json!({
+        "verdict":"request_changes", "summary":"Subtraction adds positive inputs.",
+        "findings":[{"severity":"blocking","file":"app.js","line":1,"issue":"Uses addition instead of subtraction","scenario":"sub(3, 1) returns 4 instead of 2"}],
+        "verification":"test ! -e CHECK_FAIL: exit 0"
+    });
+    let mut invalid_report = report.clone();
+    invalid_report["findings"][0]["line"] = json!(0);
+    let result = reviewer
+        .call_tool(params("report_review", invalid_report))
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    fs::write(reviewer_dir.join("app.js"), "reviewer edited this\n").unwrap();
+    fs::write(reviewer_dir.join("stray.txt"), "untracked reviewer edit").unwrap();
+    out = tool(&reviewer, "report_review", report.clone(), true).await;
+    has!(out, "Your changes were discarded");
+    assert!(!reviewer_dir.join("stray.txt").exists());
+    assert_eq!(
+        read(reviewer_dir.join("app.js")),
+        read(implementation.join("app.js"))
+    );
+    assert_eq!(h.task_status(2), "in_progress");
+    assert!(h
+        .db()
+        .query_row(
+            "SELECT review_result IS NULL FROM tasks WHERE id = 2",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
+    assert!(!h.repo.join(".agent-bus/logs/reviews.jsonl").exists());
+    fs::create_dir(reviewer_dir.join("target")).unwrap();
+    fs::write(
+        reviewer_dir.join("target/build"),
+        "ignored build output is allowed",
+    )
+    .unwrap();
+    out = call!(reviewer, "report_review", report);
+    has!(out, "Your review is saved");
+    assert_eq!(h.task_status(2), "reviewed");
+    assert_eq!(h.agent("claude-1", "current_task"), None);
+    assert_eq!(h.agent("claude-1", "status").as_deref(), Some("idle"));
+    assert_eq!(
+        h.sh("git", &["branch", "--show-current"], &reviewer_dir)
+            .trim(),
+        "agent/claude-1"
+    );
+    assert_eq!(
+        h.sh("git", &["status", "--porcelain"], &reviewer_dir)
+            .trim(),
+        ""
+    );
+    assert_eq!(
+        h.sh("git", &["rev-parse", "HEAD"], &reviewer_dir),
+        h.git(&["rev-parse", "HEAD"])
+    );
+    let entry: Value =
+        serde_json::from_str(read(h.repo.join(".agent-bus/logs/reviews.jsonl")).trim()).unwrap();
+    assert_eq!(entry["decision"], "independent_review");
+    assert_eq!(entry["blocking"], 1);
+    out = call!(lead, "wait_for_tasks", {"timeout_sec":5});
+    has!(out, "[agent-bus] claude-1 finished review #2 of task #1: request_changes (1 blocking, 0 should_fix, 0 nit)");
+    out = call!(lead, "get_task_diff", {"task_id":1});
+    for needle in [
+        "Independent review",
+        "claude-1: request_changes",
+        "[blocking] app.js:1",
+        "sub(3, 1) returns 4 instead of 2",
+    ] {
+        has!(out, needle);
+    }
+    lacks!(out, "reviewed an older snapshot");
+    fs::write(
+        implementation.join("newer.txt"),
+        "new change after review\n",
+    )
+    .unwrap();
+    out = call!(lead, "get_task_diff", {"task_id":1});
+    has!(out, "(reviewed an older snapshot)");
+    assert_eq!(fs::read(&index_path).unwrap(), index);
+    out = call!(lead, "request_review", {"task_id":1,"worker":"claude-1"});
+    has!(out, "Review task #3 of task #1 assigned to claude-1");
+    lacks!(out, "(new worker)");
+    out = call!(lead, "get_task_diff", {"task_id":1});
+    has!(out, "(review #3 in progress by claude-1)");
+    has!(out, "Uses addition instead of subtraction");
+    // Cancellation and restart must preserve detachment until the review ends.
+    call!(lead, "restart_worker", {"worker":"claude-1"});
+    assert!(!h
+        .command("git", &reviewer_dir)
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let review_lock = reviewer_dir.join(
+        h.sh(
+            "git",
+            &["rev-parse", "--git-path", "index.lock"],
+            &reviewer_dir,
+        )
+        .trim(),
+    );
+    fs::write(&review_lock, "simulate another git process").unwrap();
+    out = call_err!(lead, "cancel_task", {"task_id":3,"reason":"Review no longer needed"});
+    has!(out, "index.lock");
+    assert_eq!(h.task_status(3), "assigned");
+    assert_eq!(h.agent("claude-1", "current_task").as_deref(), Some("3"));
+    fs::remove_file(&review_lock).unwrap();
+    call!(lead, "cancel_task", {"task_id":3,"reason":"Review no longer needed"});
+    assert_eq!(h.task_status(3), "cancelled");
+    out = call!(lead, "get_task_diff", {"task_id":1});
+    has!(out, "Uses addition instead of subtraction");
+    lacks!(out, "in progress by");
+    assert_eq!(h.agent("claude-1", "current_task"), None);
+    assert_eq!(
+        h.sh("git", &["branch", "--show-current"], &reviewer_dir)
+            .trim(),
+        "agent/claude-1"
+    );
+    assert_eq!(
+        h.sh("git", &["status", "--porcelain"], &reviewer_dir)
+            .trim(),
+        ""
+    );
+    out = call!(lead, "delegate_task", {"agent":"claude","worker":"claude-1","title":"Reuse reviewer","brief":"Verify the reviewer is reusable after review cancellation."});
+    has!(out, "Task #4 assigned to claude-1");
+    call!(lead, "cancel_task", {"task_id":4});
+    out = call!(lead, "request_review", {"task_id":1,"agent":"claude"});
+    has!(out, "Review task #5 of task #1 assigned to claude-1");
+    fs::write(&review_lock, "simulate another git process").unwrap();
+    out = call_err!(lead, "stop_worker", {"worker":"claude-1"});
+    has!(out, "index.lock");
+    assert_eq!(h.task_status(5), "assigned");
+    assert_eq!(h.agent("claude-1", "current_task").as_deref(), Some("5"));
+    fs::remove_file(&review_lock).unwrap();
+    call!(lead, "stop_worker", {"worker":"claude-1"});
+    assert_eq!(h.task_status(5), "cancelled");
+    out = call!(lead, "get_task_diff", {"task_id":1});
+    has!(out, "Uses addition instead of subtraction");
+    lacks!(out, "in progress by");
+    assert_eq!(
+        h.sh("git", &["branch", "--show-current"], &reviewer_dir)
+            .trim(),
+        "agent/claude-1"
+    );
+    assert_eq!(fs::read(&index_path).unwrap(), index);
+    // An explicit worker overrides both role_reviewer and the opposite-kind default.
+    out = call!(lead, "delegate_task", {"agent":"codex","title":"Ready second Codex","brief":"Prepare a second Codex worker for an explicit review assignment."});
+    has!(out, "Task #6 assigned to codex-2");
+    let codex_dir = PathBuf::from(h.agent("codex-2", "worktree").unwrap());
+    wait_for(
+        || codex_dir.join(".fake-codex-args").exists(),
+        "second Codex starts",
+    )
+    .await;
+    call!(lead, "cancel_task", {"task_id":6});
+    let write_db = Connection::open(h.repo.join(".agent-bus/bus.db")).unwrap();
+    write_db.execute("INSERT INTO meta(key,value) VALUES ('role_reviewer','claude') ON CONFLICT(key) DO UPDATE SET value='claude'", []).unwrap();
+    out = call!(lead, "request_review", {"task_id":1,"worker":"codex-2"});
+    has!(out, "Review task #7 of task #1 assigned to codex-2");
+    let mut same_kind = h.client("codex-2").await;
+    call!(same_kind, "get_task");
+    let review_head = h.sh("git", &["rev-parse", "HEAD"], &codex_dir);
+    call!(same_kind, "report_blocked", {"task_id":7,"question":"Should this include positive-input subtraction?"});
+    out = call_err!(lead, "request_changes", {"task_id":7,"feedback":"Only inspect the existing code."});
+    has!(
+        out,
+        "review task; answer a blocked reviewer with send_message"
+    );
+    out = call_err!(lead, "request_changes", {"task_id":7,"feedback":"Only inspect the existing code.","update_base":true});
+    has!(
+        out,
+        "review task; answer a blocked reviewer with send_message"
+    );
+    out = call_err!(lead, "approve_task", {"task_id":7});
+    has!(
+        out,
+        "review task; answer a blocked reviewer with send_message"
+    );
+    out = call_err!(lead, "amend_task", {"task_id":7,"note":"Inspect only existing code."});
+    has!(
+        out,
+        "review task; answer a blocked reviewer with send_message"
+    );
+    assert_eq!(h.task_status(7), "blocked");
+    assert_eq!(h.sh("git", &["rev-parse", "HEAD"], &codex_dir), review_head);
+    call!(lead, "send_message", {"to":"codex-2","task_id":7,"text":"Yes, review positive-input subtraction."});
+    assert_eq!(h.task_status(7), "in_progress");
+    call!(same_kind, "read_inbox");
+
+    let report = json!({"verdict":"approve","summary":"Review verified against the snapshot.","findings":[],"verification":"project check: exit 0"});
+    write_db.execute_batch("CREATE TRIGGER reject_review BEFORE UPDATE ON tasks WHEN NEW.id=7 AND NEW.status='reviewed' BEGIN SELECT RAISE(ABORT, 'simulated report write failure'); END;").unwrap();
+    out = tool(&same_kind, "report_review", report.clone(), true).await;
+    has!(out, "simulated report write failure");
+    assert_eq!(h.task_status(7), "in_progress");
+    assert_eq!(h.agent("codex-2", "current_task").as_deref(), Some("7"));
+    assert!(!h
+        .command("git", &codex_dir)
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(h.git(&["rev-parse", "agent/codex-2"]), implementation_head);
+    write_db
+        .execute_batch("DROP TRIGGER reject_review;")
+        .unwrap();
+
+    // A stored review survives a subsequent restore failure, and the lead sees the failure.
+    let codex_lock = codex_dir.join(
+        h.sh(
+            "git",
+            &["rev-parse", "--git-path", "index.lock"],
+            &codex_dir,
+        )
+        .trim(),
+    );
+    fs::write(&codex_lock, "simulate another git process").unwrap();
+    out = tool(&same_kind, "report_review", report, false).await;
+    has!(out, "Your review is saved");
+    has!(out, "worktree failed");
+    assert_eq!(h.task_status(7), "reviewed");
+    assert_eq!(h.agent("codex-2", "current_task"), None);
+    out = call!(lead, "wait_for_tasks", {"timeout_sec":5});
+    has!(out, "restoring codex-2's worktree failed");
+    out = call_err!(lead, "delegate_task", {"worker":"codex-2","title":"Avoid detached worker","brief":"A detached reviewer must not receive implementation work."});
+    has!(out, "its worktree is not on branch agent/codex-2");
+    fs::remove_file(&codex_lock).unwrap();
+    h.sh("git", &["checkout", "agent/codex-2"], &codex_dir);
+    assert_eq!(
+        h.sh("git", &["status", "--porcelain"], &codex_dir).trim(),
+        ""
+    );
+    out = call_err!(same_kind, "report_review", {"verdict":"approve","summary":"A retry must not reset a branch.","findings":[],"verification":"already reported"});
+    has!(out, "no current review task");
+    assert_eq!(h.git(&["rev-parse", "agent/codex-2"]), implementation_head);
+    same_kind.close().await.unwrap();
+    reviewer.close().await.unwrap();
+    worker.close().await.unwrap();
+    lead.close().await.unwrap();
+    assert!(h.cli(&["down", "--remove-worktrees"]).status.success());
 }

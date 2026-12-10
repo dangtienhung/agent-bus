@@ -1,6 +1,233 @@
-use super::db::Task;
-use serde::Deserialize;
+use super::{
+    adapters::AgentKind,
+    db::{self, Db, Task, TaskStatus, OPEN_TASK_STATUSES, WORKING_TASK_STATUSES},
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path, time::SystemTime};
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum Verdict {
+    Approve,
+    RequestChanges,
+}
+
+impl Verdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::RequestChanges => "request_changes",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum Severity {
+    Blocking,
+    ShouldFix,
+    Nit,
+}
+
+impl Severity {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Blocking => "blocking",
+            Self::ShouldFix => "should_fix",
+            Self::Nit => "nit",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[schemars(inline)]
+pub struct Finding {
+    pub severity: Severity,
+    #[serde(default)]
+    #[schemars(with = "String")]
+    pub file: Option<String>,
+    #[serde(default)]
+    #[schemars(with = "i64", range(min = 1, max = 9007199254740991_i64))]
+    pub line: Option<i64>,
+    #[schemars(length(min = 1))]
+    pub issue: String,
+    #[serde(default)]
+    #[schemars(with = "String")]
+    pub scenario: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct ReportReview {
+    pub verdict: Verdict,
+    #[schemars(length(min = 1))]
+    pub summary: String,
+    pub findings: Vec<Finding>,
+    #[schemars(length(min = 1))]
+    pub verification: String,
+}
+
+impl ReportReview {
+    pub fn counts(&self) -> [usize; 3] {
+        [Severity::Blocking, Severity::ShouldFix, Severity::Nit].map(|severity| {
+            self.findings
+                .iter()
+                .filter(|f| f.severity == severity)
+                .count()
+        })
+    }
+}
+
+pub fn reviewer_kind(
+    explicit: Option<&str>,
+    role: Option<&str>,
+    implementer: AgentKind,
+) -> anyhow::Result<AgentKind> {
+    if let Some(value) = explicit.or(role.filter(|value| !value.is_empty())) {
+        return AgentKind::parse(value);
+    }
+    Ok(match implementer {
+        AgentKind::Codex => AgentKind::Claude,
+        AgentKind::Claude => AgentKind::Codex,
+    })
+}
+
+pub fn require_reviewable(db: &Db, task: &Task, reviewer: Option<&str>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        reviewer != Some(task.worker.as_str()),
+        "The implementing worker {} cannot review its own task.",
+        task.worker
+    );
+    anyhow::ensure!(
+        task.kind.as_deref() != Some("review"),
+        "Task #{} is a review task; request_review requires an implementation task.",
+        task.id
+    );
+    anyhow::ensure!(
+        task.status == TaskStatus::Done,
+        "Task #{} is {}; only a done implementation task can be reviewed.",
+        task.id,
+        task.status.as_str()
+    );
+    if let Some(review) = db::task_reviews(db, task.id)?
+        .iter()
+        .find(|t| OPEN_TASK_STATUSES.contains(&t.status))
+    {
+        anyhow::bail!(
+            "Review task #{} of task #{} is already open ({}).",
+            review.id,
+            task.id,
+            review.worker
+        );
+    }
+    Ok(())
+}
+
+pub fn require_review_task(
+    task: &Task,
+    worker: &str,
+    current_task: Option<i64>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        task.kind.as_deref() == Some("review"),
+        "Task #{} is an implementation task; use report_done.",
+        task.id
+    );
+    anyhow::ensure!(
+        task.worker == worker && current_task == Some(task.id),
+        "Task #{} is not your current review task.",
+        task.id
+    );
+    anyhow::ensure!(
+        WORKING_TASK_STATUSES.contains(&task.status),
+        "Review task #{} is {}.",
+        task.id,
+        task.status.as_str()
+    );
+    Ok(())
+}
+
+pub fn require_implementation_task(task: &Task) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        task.kind.as_deref() != Some("review"),
+        "Task #{} is a review task; use report_review.",
+        task.id
+    );
+    Ok(())
+}
+
+pub fn require_lead_implementation_task(task: &Task) -> anyhow::Result<()> {
+    anyhow::ensure!(task.kind.as_deref() != Some("review"),
+        "Task #{} is a review task; answer a blocked reviewer with send_message, or cancel_task it.", task.id);
+    Ok(())
+}
+
+pub fn section(reviews: &[Task], current_tree: &str) -> anyhow::Result<String> {
+    let open = reviews
+        .iter()
+        .find(|t| OPEN_TASK_STATUSES.contains(&t.status));
+    let reviewed = reviews.iter().find(|t| t.status == TaskStatus::Reviewed);
+    if open.is_none() && reviewed.is_none() {
+        return Ok(String::new());
+    }
+    let mut text = "\n\nIndependent review".to_owned();
+    if let Some(task) = open {
+        text.push_str(&format!(
+            "\n(review #{} in progress by {})",
+            task.id, task.worker
+        ));
+    }
+    let Some(task) = reviewed else {
+        return Ok(text);
+    };
+    let Some(result) = task.review_result.as_deref() else {
+        return Ok(text);
+    };
+    let result: ReportReview = serde_json::from_str(result)?;
+    let stale = if task.reviewed_tree.as_deref() != Some(current_tree) {
+        " (reviewed an older snapshot)"
+    } else {
+        ""
+    };
+    text.push_str(&format!(
+        "\nReview #{} by {}: {}{stale}\n{}\nVerification:\n{}",
+        task.id,
+        task.worker,
+        result.verdict.as_str(),
+        result.summary,
+        result.verification
+    ));
+    for (i, finding) in result.findings.iter().enumerate() {
+        let location = finding.file.as_deref().unwrap_or("");
+        let line = finding.line.map(|n| format!(":{n}")).unwrap_or_default();
+        text.push_str(&format!(
+            "\n{}. [{}] {location}{line}: {}",
+            i + 1,
+            finding.severity.as_str(),
+            finding.issue
+        ));
+        if let Some(scenario) = &finding.scenario {
+            text.push_str(&format!("\n   Scenario: {scenario}"));
+        }
+    }
+    Ok(text)
+}
+
+pub fn append_independent(dir: &Path, task: &Task, result: &ReportReview) -> anyhow::Result<()> {
+    let [blocking, should_fix, nit] = result.counts();
+    write_entry(
+        dir,
+        &serde_json::json!({
+            "ts": crate::iso_timestamp(SystemTime::now()), "task_id": task.review_of,
+            "review_task_id": task.id, "title": task.title, "worker": task.worker,
+            "decision": "independent_review", "round": 0, "text": result.summary,
+            "verdict": result.verdict.as_str(), "blocking": blocking, "should_fix": should_fix, "nit": nit,
+            "reviewed_tree": task.reviewed_tree
+        }),
+    )
+}
 
 pub fn append(
     dir: &Path,
@@ -23,7 +250,11 @@ pub fn append(
         entry["check"] = check.into();
         entry["merged"] = merged.into();
     }
-    let mut line = serde_json::to_vec(&entry)?;
+    write_entry(dir, &entry)
+}
+
+fn write_entry(dir: &Path, entry: &serde_json::Value) -> anyhow::Result<()> {
+    let mut line = serde_json::to_vec(entry)?;
     line.push(b'\n');
     let logs = dir.join("logs");
     fs::create_dir_all(&logs)?;
@@ -74,6 +305,151 @@ pub fn recent(dir: &Path, count: usize) -> anyhow::Result<Vec<String>> {
 mod tests {
     use super::*;
     use crate::core::db::{create_task, get_task, open_db, NewTask};
+
+    #[test]
+    fn reviewer_kind_obeys_explicit_role_and_opposite_defaults() {
+        use AgentKind::*;
+        assert_eq!(
+            reviewer_kind(Some("codex"), Some("claude"), Codex).unwrap(),
+            Codex
+        );
+        assert_eq!(reviewer_kind(None, Some("codex"), Codex).unwrap(), Codex);
+        assert_eq!(reviewer_kind(None, Some("claude"), Claude).unwrap(), Claude);
+        assert_eq!(reviewer_kind(None, Some(""), Codex).unwrap(), Claude);
+        assert_eq!(reviewer_kind(None, None, Claude).unwrap(), Codex);
+        assert!(reviewer_kind(Some("unknown"), None, Codex).is_err());
+    }
+
+    #[test]
+    fn review_refusals_sections_and_decision_log() {
+        use super::super::db::{update_task, TaskUpdate};
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(dir.path()).unwrap();
+        let id = create_task(
+            &db,
+            &NewTask {
+                acceptance: None,
+                title: "Implementation",
+                brief: "original",
+                worker: "codex-1",
+                base: "base",
+            },
+        )
+        .unwrap();
+        let mut task = get_task(&db, id).unwrap().unwrap();
+        assert!(require_reviewable(&db, &task, None)
+            .unwrap_err()
+            .to_string()
+            .contains("only a done"));
+        assert!(require_review_task(&task, "codex-1", Some(id))
+            .unwrap_err()
+            .to_string()
+            .contains("use report_done"));
+        task.status = TaskStatus::Done;
+        require_reviewable(&db, &task, None).unwrap();
+        assert!(require_reviewable(&db, &task, Some("codex-1"))
+            .unwrap_err()
+            .to_string()
+            .contains("cannot review its own task"));
+        let review_id = create_task(
+            &db,
+            &NewTask {
+                acceptance: None,
+                title: "Review",
+                brief: "review",
+                worker: "claude-1",
+                base: "commit",
+            },
+        )
+        .unwrap();
+        update_task(
+            &db,
+            review_id,
+            &TaskUpdate {
+                kind: Some("review".into()),
+                review_of: Some(id),
+                reviewed_tree: Some("tree".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut review = get_task(&db, review_id).unwrap().unwrap();
+        assert!(require_reviewable(&db, &task, None)
+            .unwrap_err()
+            .to_string()
+            .contains(&format!("Review task #{review_id}")));
+        assert!(require_reviewable(&db, &review, None)
+            .unwrap_err()
+            .to_string()
+            .contains("implementation task"));
+        assert!(require_implementation_task(&review)
+            .unwrap_err()
+            .to_string()
+            .contains("use report_review"));
+        assert!(require_review_task(&review, "codex-1", Some(review_id)).is_err());
+        assert!(require_review_task(&review, "claude-1", None).is_err());
+        require_review_task(&review, "claude-1", Some(review_id)).unwrap();
+        assert!(section(std::slice::from_ref(&review), "tree")
+            .unwrap()
+            .contains(&format!("(review #{review_id} in progress by claude-1)")));
+        let report: ReportReview = serde_json::from_value(serde_json::json!({
+            "verdict": "request_changes", "summary": "Subtraction adds.", "verification": "node test.js: failed as expected",
+            "findings": [{"severity": "blocking", "file": "app.js", "line": 2, "issue": "Uses addition", "scenario": "sub(3, 1) returns 4"}]
+        })).unwrap();
+        assert_eq!(report.counts(), [1, 0, 0]);
+        review.review_result = Some(serde_json::to_string(&report).unwrap());
+        review.status = TaskStatus::Reviewed;
+        assert!(require_review_task(&review, "claude-1", Some(review_id)).is_err());
+        let section_text = section(std::slice::from_ref(&review), "tree").unwrap();
+        for text in [
+            "Independent review",
+            "claude-1: request_changes",
+            "1. [blocking] app.js:2: Uses addition",
+            "Scenario: sub(3, 1) returns 4",
+        ] {
+            assert!(section_text.contains(text), "{section_text}");
+        }
+        assert!(!section_text.contains("older snapshot"));
+        assert!(section(std::slice::from_ref(&review), "new-tree")
+            .unwrap()
+            .contains("(reviewed an older snapshot)"));
+        assert!(section(&[], "tree").unwrap().is_empty());
+        let mut open = review.clone();
+        open.id += 1;
+        open.status = TaskStatus::Assigned;
+        open.review_result = None;
+        let mut cancelled = open.clone();
+        cancelled.id += 1;
+        cancelled.status = TaskStatus::Cancelled;
+        let combined = section(
+            &[cancelled.clone(), open.clone(), review.clone()],
+            "new-tree",
+        )
+        .unwrap();
+        assert!(combined.contains(&format!("(review #{} in progress by claude-1)", open.id)));
+        assert!(combined.contains("Uses addition"));
+        assert!(combined.contains("reviewed an older snapshot"));
+        let completed = section(&[cancelled.clone(), review.clone()], "tree").unwrap();
+        assert!(completed.contains("Uses addition"));
+        assert!(!completed.contains("in progress"));
+        assert!(section(&[cancelled], "tree").unwrap().is_empty());
+        assert!(require_lead_implementation_task(&review)
+            .unwrap_err()
+            .to_string()
+            .contains("send_message"));
+        require_lead_implementation_task(&task).unwrap();
+        append_independent(dir.path(), &review, &report).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.path().join("logs/reviews.jsonl")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(entry["task_id"], id);
+        assert_eq!(entry["review_task_id"], review_id);
+        assert_eq!(entry["decision"], "independent_review");
+        assert_eq!(entry["verdict"], "request_changes");
+        assert_eq!(entry["blocking"], 1);
+        assert!(recent(dir.path(), 1).unwrap()[0].contains("independent_review"));
+    }
 
     #[test]
     fn decisions_append_json_lines_and_recent_handles_missing_logs() {

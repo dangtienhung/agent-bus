@@ -17,6 +17,13 @@ fn describe(message: &Message) -> String {
         .filter(|id| *id != 0)
         .map(|id| format!(" task #{id}"))
         .unwrap_or_default();
+    if message.kind == "review_done" {
+        return format!(
+            "{} finished review #{}",
+            message.from_agent,
+            message.task_id.unwrap_or_default()
+        );
+    }
     let description = match message.kind.as_str() {
         "task_done" => format!("{} finished", message.from_agent),
         "task_blocked" => format!("{} is blocked on", message.from_agent),
@@ -248,6 +255,12 @@ mod tests {
         blocked.task_id = Some(8);
         assert_eq!(summarize(&[message("task_done"), blocked], true), "[agent-bus] codex-1 finished task #7; codex-2 is blocked on task #8. Call wait_for_tasks (it returns immediately) and/or read_inbox, then continue the review workflow.");
     }
+    #[test]
+    fn review_notice_names_the_finished_review() {
+        assert_eq!(summarize(&[message("review_done")], true),
+            "[agent-bus] codex-1 finished review #7. Call wait_for_tasks (it returns immediately) and/or read_inbox, then continue the review workflow.");
+    }
+
     #[test]
     fn run_budget_notice_describes_the_run() {
         let mut notice = message("run_over_budget");
