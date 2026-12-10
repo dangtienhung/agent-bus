@@ -8,6 +8,9 @@ use crate::{
 };
 use std::{fs, path::Path};
 
+pub const SAFE_CLAUDE_WORKER_ARGS: &str = "--permission-mode acceptEdits";
+pub const BYPASS_CLAUDE_WORKER_ARGS: &str = "--dangerously-skip-permissions";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentKind {
     Codex,
@@ -165,9 +168,9 @@ pub fn launch_files(
             let safe = db::get_meta(db, "permission_mode")?.as_deref() == Some("safe");
             let args = db::get_meta(db, "claude_worker_args")?.unwrap_or_else(|| {
                 if safe {
-                    "--permission-mode acceptEdits".into()
+                    SAFE_CLAUDE_WORKER_ARGS.into()
                 } else {
-                    "--dangerously-skip-permissions".into()
+                    BYPASS_CLAUDE_WORKER_ARGS.into()
                 }
             });
             let command = format!(

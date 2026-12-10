@@ -60,32 +60,9 @@ pub fn load(root: &Path) -> anyhow::Result<Option<ProjectConfig>> {
         .with_context(|| format!("Cannot read {}", path.display()))?;
     let config: ProjectConfig =
         toml::from_str(&source).map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
-    if let Some(layout) = &config.session.layout {
-        anyhow::ensure!(
-            matches!(layout.as_str(), "background" | "split"),
-            "{}: session.layout must be background or split (got '{layout}')",
-            path.display()
-        );
-    }
-    for (key, value) in [
-        ("roles.implementer", &config.roles.implementer),
-        ("roles.reviewer", &config.roles.reviewer),
-    ] {
-        if let Some(kind) = value {
-            anyhow::ensure!(
-                matches!(kind.as_str(), "codex" | "claude"),
-                "{}: {key} must be codex or claude (got '{kind}')",
-                path.display()
-            );
-        }
-    }
-    for kind in config.agents.keys() {
-        anyhow::ensure!(
-            matches!(kind.as_str(), "codex" | "claude"),
-            "{}: agents.{kind} is unknown; expected codex or claude",
-            path.display()
-        );
-    }
+    config
+        .validate()
+        .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
     Ok(Some(config))
 }
 
@@ -94,6 +71,52 @@ pub fn resolve<T>(cli: Option<T>, env: Option<T>, file: Option<T>, default: T) -
 }
 
 impl ProjectConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for (key, value) in [
+            ("max_workers", self.session.max_workers),
+            ("max_rounds", self.session.max_rounds),
+        ] {
+            anyhow::ensure!(
+                value != Some(0),
+                "session.{key} must be a positive integer."
+            );
+        }
+        for (key, value) in [
+            ("task_budget_min", self.session.task_budget_min),
+            ("run_budget_min", self.session.run_budget_min),
+        ] {
+            anyhow::ensure!(
+                value.is_none_or(|n| n <= i64::MAX as u64),
+                "session.{key} must be a non-negative integer no greater than {}.",
+                i64::MAX
+            );
+        }
+        if let Some(layout) = &self.session.layout {
+            anyhow::ensure!(
+                matches!(layout.as_str(), "background" | "split"),
+                "session.layout must be background or split (got '{layout}')"
+            );
+        }
+        for (key, value) in [
+            ("roles.implementer", &self.roles.implementer),
+            ("roles.reviewer", &self.roles.reviewer),
+        ] {
+            if let Some(kind) = value {
+                anyhow::ensure!(
+                    matches!(kind.as_str(), "codex" | "claude"),
+                    "{key} must be codex or claude (got '{kind}')"
+                );
+            }
+        }
+        for kind in self.agents.keys() {
+            anyhow::ensure!(
+                matches!(kind.as_str(), "codex" | "claude"),
+                "agents.{kind} is unknown; expected codex or claude"
+            );
+        }
+        Ok(())
+    }
+
     /// Only explicitly configured values contribute metadata. Wiring must keep CLI and
     /// environment precedence over these values (CLI > env > file > default).
     pub fn meta_pairs(&self) -> Vec<(&'static str, String)> {
@@ -176,9 +199,7 @@ mod tests {
                 ("layout", "background"),
                 ("permission_mode", "bypass"),
                 ("codex_bin", "codex"),
-                ("codex_args", "--dangerously-bypass-approvals-and-sandbox"),
                 ("claude_bin", "claude"),
-                ("claude_worker_args", "--dangerously-skip-permissions"),
                 ("role_implementer", "codex"),
                 ("role_reviewer", "claude"),
             ]

@@ -236,7 +236,7 @@ The lead sees the addition within about two minutes, when its current `wait_for_
 ```
 
 1. **Request.** You type into the lead pane. Claude reads the code, splits the work into independent tasks and calls `delegate_task` with an optional `acceptance` list. Items can be strings or objects `{text, cmd}`; the bus runs each `cmd` during reporting and approval. The lead prompt asks for 3–6 checkable items, including one thing that must NOT happen; workers see them numbered after the brief.
-2. **Delegate.** `delegate_task` selects `agent: "codex"` (default) or `agent: "claude"`, reusing a worker of that kind or opening a new pane in the background `workers` window. Names are `codex-N` or `claude-N`, with worktrees in `.agent-bus/worktrees/<name>` and branches `agent/<name>`. Both kinds share `--max-workers`. The lead keeps its full-width window. Use `up --layout split` for worker panes on the right of the lead instead.
+2. **Delegate.** `delegate_task` selects `agent: "codex"` or `agent: "claude"` (defaulting to `roles.implementer`, or Codex when unset), reusing a worker of that kind or opening a new pane in the background `workers` window. Names are `codex-N` or `claude-N`, with worktrees in `.agent-bus/worktrees/<name>` and branches `agent/<name>`. Both kinds share `--max-workers`. The lead keeps its full-width window. Use `up --layout split` for worker panes on the right of the lead instead.
 3. **Work.** The worker calls `get_task`, runs tests once on the clean worktree, makes changes and calls `report_done` with required `verification`: commands run and their last output lines. The configured self-check and acceptance commands must pass or time out before review. `report_blocked` asks the lead a question. `amend_task` updates reach busy Codex workers mid-turn. Busy Claude workers are never steered; their Stop hook delivers queued notices at turn end. A worker cannot report done before reading task updates.
 4. **Review.** The bus notifies Claude. Claude calls `get_task_diff`, which repeats the acceptance criteria and warns `Overlap: <path> is also changed by task #N` when two open tasks change the same file. Claude checks each criterion against the diff and verification output, reads files and runs tests in the worktree. Non-trivial diffs get an independent read-only review. Claude either calls `request_changes` (3 rounds max by default) or `approve_task` with an optional `rationale` naming the criteria checked. Every decision is appended to `.agent-bus/logs/reviews.jsonl`; from review round 2, `request_changes` reminds the lead to add a one-line rule to AGENTS.md / CLAUDE.md when the problem is a pattern.
 5. **Check and merge.** `get_task_diff` checks whether the changes still merge cleanly after other tasks have merged. If they conflict, Claude calls `request_changes` with `update_base: true`: the bus moves the worker's changes onto the latest branch, and the worker resolves conflict markers before anything is committed. On approval, the project check (if configured with `--check`) and acceptance commands run; then the changes are committed on the worker branch and merged with `git merge --no-ff` into the branch you started on.
@@ -287,6 +287,7 @@ Environment variables read by `agent-bus up` and `agent-bus run` (run budget app
 | Variable | Default | Notes |
 |---|---|---|
 | `AGENT_BUS_SAFE_MODE` | `0` | `1` is the same as `up --safe` (see [Permissions](#permissions)) |
+| `AGENT_BUS_MAX_WORKERS` / `AGENT_BUS_MAX_ROUNDS` | `3` / `3` | Same as `--max-workers` / `--max-rounds`; positive integers |
 | `AGENT_BUS_LAYOUT` | `background` | Same as `up --layout background\|split`; sessions created by older versions keep `split` |
 | `AGENT_BUS_CODEX_ARGS` | `--dangerously-bypass-approvals-and-sandbox` (`-s workspace-write -a never` with `--safe`) | Replaces the default Codex flags. Never combine the bypass flag with `-a`: Codex exits with an error. Add e.g. `-m <model>` |
 | `AGENT_BUS_CLAUDE_ARGS` | (empty) | Extra Claude lead flags, e.g. `--model opus`. `--dangerously-skip-permissions` is added unless `--safe`; these extras are not used for workers |
@@ -307,13 +308,31 @@ agent-bus **never edits your config files**. Everything is passed as launch flag
 
 The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in a commit.
 
-### Project file (validation only)
+### Project file
 
-`agent-bus.toml` currently has a loader and validation only; wiring into `up`/`run` is planned. Neither command reads the file yet, so it does not change session settings or select worker roles. Copy [agent-bus.example.toml](agent-bus.example.toml) to the repository root to try `agent-bus config check`.
+`agent-bus up` and `agent-bus run` load `agent-bus.toml` from the git repository root, including when invoked from a subdirectory. Copy [agent-bus.example.toml](agent-bus.example.toml) there to share settings with your team. Every key is optional. Settings follow **CLI flag > environment variable > project file > built-in default** wherever those overrides exist. A loaded file prints `Using agent-bus.toml.`; invalid values abort before starting new agents. Attaching to an already running session skips file/settings validation.
 
-The file accepts optional `[session]` settings (`max_workers`, `max_rounds`, `check`, `task_budget_min`, `run_budget_min`, `layout`, `safe`), `[roles]` (`implementer`, `reviewer`), and `[agents.codex]` / `[agents.claude]` (`bin`, `args`). Layout must be `background` or `split`; role values and agent names must be `codex` or `claude`. Unknown keys and invalid types or values are errors. `config check` prints explicit values using session metadata names, or `No agent-bus.toml found.` when absent, and exits non-zero on errors. It does not start agents or modify the bus database.
+| Project key | CLI override | Environment override | Default |
+|---|---|---|---|
+| `session.max_workers` | `--max-workers` | `AGENT_BUS_MAX_WORKERS` | `3` |
+| `session.max_rounds` | `--max-rounds` | `AGENT_BUS_MAX_ROUNDS` | `3` |
+| `session.check` | `--check` | `AGENT_BUS_CHECK_CMD` | Empty (no project check) |
+| `session.task_budget_min` | `--task-budget-min` | `AGENT_BUS_TASK_BUDGET_MIN` | `60` |
+| `session.run_budget_min` | `run --run-budget-min` | `AGENT_BUS_RUN_BUDGET_MIN` | `240`, applies to new runs |
+| `session.layout` | `--layout` | `AGENT_BUS_LAYOUT` | `background` |
+| `session.safe` | `--safe` | `AGENT_BUS_SAFE_MODE` | `false` |
+| `agents.codex.bin` | — | `AGENT_BUS_CODEX_BIN` | `codex` |
+| `agents.codex.args` | — | `AGENT_BUS_CODEX_ARGS` | Permission flags described above |
+| `agents.claude.bin` | — | `AGENT_BUS_CLAUDE_BIN` | `claude`, for the lead and Claude workers |
+| `agents.claude.args` | — | — | `--dangerously-skip-permissions`, or `--permission-mode acceptEdits` in safe mode; workers only |
+| `roles.implementer` | — | — | `codex`; sets `delegate_task`'s default worker kind when `agent` and `worker` are omitted |
+| `roles.reviewer` | — | — | Unset; saved as `role_reviewer` but not used yet |
 
-Claude worker launches read session metadata `claude_bin` (saved by `up` from `AGENT_BUS_CLAUDE_BIN`, default `claude`) and optional `claude_worker_args`. Without an arguments override, workers use the permission flags described above. These are separate from the lead's extra `AGENT_BUS_CLAUDE_ARGS`; the project file does not set live metadata yet.
+`--safe` always enables safe mode. Otherwise, a set `AGENT_BUS_SAFE_MODE` enables it only when its value is `1`; `0` or an empty value overrides `safe = true` in the file. Explicit Codex or Claude worker arguments replace their defaults, including permission flags. The example file leaves argument overrides commented out; safe mode warns on stderr if resolved worker arguments still contain bypass flags. `agents.claude.args` does not affect the lead's extra `AGENT_BUS_CLAUDE_ARGS`.
+
+Worker/review limits must be positive integers; time budgets are non-negative integers (`0` disables), layout is `background` or `split`, and roles/agent names are `codex` or `claude`. Unknown keys and invalid types or values produce an error naming the file and key. `agent-bus config check` validates and prints explicit settings without starting agents or modifying the bus database; it prints `No agent-bus.toml found.` when absent.
+
+Each new session writes resolved values, including defaults for removed role and Claude-argument keys, so old overrides do not linger in `bus.db`. `run --resume` keeps its original budget/start time and the existing saved limits, session name, check, layout, task budget and permission-mode restoration through CLI arguments, with the same override rules as before. Binaries, worker arguments and roles are resolved again from environment > file > defaults, exactly as for a new session.
 
 ## MCP tools
 
@@ -321,7 +340,7 @@ Claude worker launches read session metadata `claude_bin` (saved by `up` from `A
 |---|---|---|
 | `delegate_task`, `wait_for_tasks`, `get_task_diff`, `request_changes`, `approve_task`, `amend_task`, `cancel_task`, `peek_worker`, `restart_worker`, `stop_worker`, `finish_run` | `get_task`, `report_done`, `report_blocked` | `send_message`, `read_inbox`, `list_status` |
 
-`delegate_task` accepts `agent: "codex"` or `agent: "claude"`. If `worker` names an existing worker and `agent` is omitted, that worker's kind is used; if both are provided, they must match. Otherwise the default is Codex. Both kinds share the worker limit: if idle workers of another kind occupy all slots, the response includes `worker slots are used`; stop one with `stop_worker` or delegate to its kind.
+`delegate_task` accepts `agent: "codex"` or `agent: "claude"`. If `worker` names an existing worker and `agent` is omitted, that worker's kind is used; if both are provided, they must match. When neither is supplied, `roles.implementer` sets the default worker kind (Codex when unset). `roles.reviewer` is saved but not used yet. Both kinds share the worker limit: if idle workers of another kind occupy all slots, the response includes `worker slots are used`; stop one with `stop_worker` or delegate to its kind.
 
 An `acceptance` list can mix plain text and commands:
 

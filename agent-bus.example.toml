@@ -14,10 +14,11 @@ safe = false            # true enables permission prompts and worker sandboxing
 implementer = "codex"    # codex | claude, for normal tasks
 reviewer = "claude"      # codex | claude, for review tasks
 
+# Explicit args replace the permission defaults, including in safe mode.
 [agents.codex]
 bin = "codex"
-args = "--dangerously-bypass-approvals-and-sandbox"
+# args = "--dangerously-bypass-approvals-and-sandbox"
 
 [agents.claude]
 bin = "claude"
-args = "--dangerously-skip-permissions"
+# args = "--dangerously-skip-permissions"

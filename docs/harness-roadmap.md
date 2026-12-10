@@ -49,20 +49,22 @@ A run is one goal pursued until it is done, fails, or needs a person. Nobody has
 Implemented in Unreleased:
 
 - `core/adapters.rs` supports Codex and Claude Code workers. `delegate_task` accepts `agent`
-  (`codex` by default, or `claude`), with per-kind names `codex-N` / `claude-N` and a shared worker
+  (`codex` or `claude`, defaulting to `roles.implementer` or Codex when unset), with per-kind names `codex-N` / `claude-N` and a shared worker
   limit. `restart_worker` keeps the kind. Claude launches use `claude_bin` and `claude_worker_args`;
   busy Claude workers are never steered and receive queued notices through their Stop hook.
 - Acceptance criteria can mix strings and `{text, cmd}` objects. Commands run in the worker's
   worktree at reporting and approval; `skip_check` at approval skips them along with the project check.
-- `agent-bus.toml` has a loader and validation only, exposed by `agent-bus config check`. It validates
-  session settings, `implementer` / `reviewer` role declarations and Codex/Claude agent entries.
-  Neither `up` nor `run` reads the file yet.
+- `up` and `run` load `agent-bus.toml` from the git root with CLI > environment > file > default
+  precedence. Session limits, checks, budgets, layout, permissions and agent binaries/worker arguments
+  configure new sessions. `roles.implementer` sets `delegate_task`'s default worker kind;
+  `roles.reviewer` is saved but not used yet. Removed overrides reset to defaults. Resume retains its
+  existing session-flag restoration and run budget/start time; binaries, worker arguments and roles
+  resolve afresh from environment > file > default. `agent-bus config check`
+  validates and prints explicit settings without starting agents or modifying the bus database.
 
 Remaining:
 
-- Wire `agent-bus.toml` into `up` / `run`, keeping CLI > environment > file > default precedence.
-- Use role assignments to choose agents for planning, implementation, review and testing. Parsed
-  role declarations currently have no effect on task delegation.
+- Use `roles.reviewer` to choose review workers, and add planning/testing role selection.
 - Launch a real read-only reviewer worker, so the lead no longer grades work alone.
 - Add more agent kinds, such as Gemini.
 
