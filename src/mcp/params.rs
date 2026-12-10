@@ -89,7 +89,7 @@ pub const CANCEL_TASK_DESCRIPTION: &str =
 pub struct DelegateTask {
     #[serde(default)]
     #[schemars(
-        description = "Worker agent for this task: codex or claude. Defaults to the session's implementer role (codex unless agent-bus.toml sets roles.implementer). Reuses an idle worker of that kind or starts a new one.",
+        description = "Worker agent for this task: codex, claude or gemini. Defaults to the session's implementer role (codex unless agent-bus.toml sets roles.implementer). Reuses an idle worker of that kind or starts a new one.",
         with = "String"
     )]
     pub agent: Option<String>,
@@ -323,7 +323,7 @@ pub struct RequestReview {
 }
 
 pub const REQUEST_REVIEW_DESCRIPTION: &str =
-    "Ask another worker to review a done implementation task's exact snapshot without editing it. Defaults to roles.reviewer, then the opposite agent kind. The lead still decides whether to approve or request changes.";
+    "Ask another worker to review a done implementation task's exact snapshot without editing it. Defaults to roles.reviewer, then Claude for Codex/Gemini implementations or Codex for Claude implementations. The lead still decides whether to approve or request changes.";
 
 pub const REPORT_REVIEW_DESCRIPTION: &str =
     "Report your current read-only review task with a verdict, verified findings, and test evidence. Refuses and discards any edits to the reviewed snapshot. Use report_done for implementation tasks.";

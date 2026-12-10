@@ -1,7 +1,7 @@
 # Harness roadmap
 
 agent-bus today is an orchestration harness that a person drives: a Claude Code lead in an interactive
-session delegates to Codex or Claude workers, reviews their diffs and merges them. The goal of this
+session delegates to Codex, Claude or Gemini workers, reviews their diffs and merges them. The goal of this
 roadmap is a harness that owns the whole loop: it takes a goal, plans tasks with checkable acceptance criteria,
 runs workers in parallel, makes them prove their work, reviews independently, merges behind a gate, and
 calls a person only when a decision is needed or a budget runs out.
@@ -48,10 +48,10 @@ A run is one goal pursued until it is done, fails, or needs a person. Nobody has
 
 Implemented in Unreleased:
 
-- `core/adapters.rs` supports Codex and Claude Code workers. `delegate_task` accepts `agent`
-  (`codex` or `claude`, defaulting to `roles.implementer` or Codex when unset), with per-kind names `codex-N` / `claude-N` and a shared worker
+- `core/adapters.rs` supports Codex, Claude Code and Gemini CLI workers. `delegate_task` accepts `agent`
+  (`codex`, `claude` or `gemini`, defaulting to `roles.implementer` or Codex when unset), with per-kind names `codex-N` / `claude-N` / `gemini-N` and a shared worker
   limit. `restart_worker` keeps the kind. Claude launches use `claude_bin` and `claude_worker_args`;
-  busy Claude workers are never steered and receive queued notices through their Stop hook.
+  busy Claude and Gemini workers are never steered and receive queued notices through their turn-end hook. Gemini launches use `gemini_bin`, `gemini_worker_args` and a generated system-settings file for MCP and BeforeAgent/AfterAgent hooks.
 - Acceptance criteria can mix strings and `{text, cmd}` objects. Commands run in the worker's
   worktree at reporting and approval; `skip_check` at approval skips them along with the project check.
 - `up` and `run` load `agent-bus.toml` from the git root with CLI > environment > file > default
@@ -62,15 +62,23 @@ Implemented in Unreleased:
   resolve afresh from environment > file > default. `agent-bus config check`
   validates and prints explicit settings without starting agents or modifying the bus database.
 - `request_review` launches a real read-only reviewer on an exact detached snapshot, using
-  `agent` > named worker's kind > `roles.reviewer` > the opposite kind of the implementer.
+  `agent` > named worker's kind > `roles.reviewer` > Claude for Codex/Gemini implementations or Codex for Claude implementations.
   `report_review` stores structured findings, logs verdict/counts and restores the reviewer's branch.
   `get_task_diff` shows the latest open/completed reviews and stale-snapshot notes; the lead verifies
   findings and makes the final decision on the implementation task.
 
 Remaining:
 
+- A generic, configurable worker adapter, so a new agent CLI can be added from `agent-bus.toml`
+  without Rust code: e.g. `[agents.<name>]` with `adapter = "generic"`, the launch command and
+  arguments, how the MCP server is supplied (config file path/format, env var or CLI flag, with
+  `{cli}`, `{agent}`, `{bus_dir}`, `{worktree}` placeholders), how the initial prompt and worker
+  rules are passed, and how turn end is detected (a hook command calling `agent-bus hook worker-stop`,
+  or a fallback that treats an unchanged pane as idle). Codex, Claude and Gemini stay built-in
+  adapters; candidates for the generic one include opencode and cursor-agent. An agent qualifies
+  only if it supports MCP tools and runs interactively in a terminal.
+- Allow a lead other than Claude Code (today the lead relies on Claude's Stop/UserPromptSubmit hooks and --append-system-prompt).
 - Add planning/testing role selection.
-- Add more agent kinds, such as Gemini.
 
 ## Phase 3: measurement
 

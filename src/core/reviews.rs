@@ -89,7 +89,7 @@ pub fn reviewer_kind(
         return AgentKind::parse(value);
     }
     Ok(match implementer {
-        AgentKind::Codex => AgentKind::Claude,
+        AgentKind::Codex | AgentKind::Gemini => AgentKind::Claude,
         AgentKind::Claude => AgentKind::Codex,
     })
 }
@@ -317,6 +317,9 @@ mod tests {
         assert_eq!(reviewer_kind(None, Some("claude"), Claude).unwrap(), Claude);
         assert_eq!(reviewer_kind(None, Some(""), Codex).unwrap(), Claude);
         assert_eq!(reviewer_kind(None, None, Claude).unwrap(), Codex);
+        assert_eq!(reviewer_kind(None, None, Gemini).unwrap(), Claude);
+        assert_eq!(reviewer_kind(Some("gemini"), None, Codex).unwrap(), Gemini);
+        assert_eq!(reviewer_kind(None, Some("gemini"), Claude).unwrap(), Gemini);
         assert!(reviewer_kind(Some("unknown"), None, Codex).is_err());
     }
 

@@ -1112,6 +1112,7 @@ mod tests {
             assert_eq!(default_worker_kind(value), AgentKind::Codex);
         }
         assert_eq!(default_worker_kind(Some("claude")), AgentKind::Claude);
+        assert_eq!(default_worker_kind(Some("gemini")), AgentKind::Gemini);
     }
 
     #[test]

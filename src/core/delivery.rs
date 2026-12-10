@@ -116,7 +116,9 @@ fn claim_delivery(
         }
         let steer = agent.status == AgentStatus::Busy;
         if steer
-            && (agent.role == "lead" || agent.kind.as_deref() == Some("claude") || !steer_workers)
+            && (agent.role == "lead"
+                || matches!(agent.kind.as_deref(), Some("claude" | "gemini"))
+                || !steer_workers)
         {
             return Ok(None);
         }
@@ -177,6 +179,39 @@ mod tests {
         );
         assert_eq!(
             get_agent(&db, "claude-1").unwrap().unwrap().status,
+            AgentStatus::Busy
+        );
+    }
+
+    #[test]
+    fn busy_gemini_workers_leave_messages_for_the_stop_hook() {
+        use crate::core::db::{self, NewMessage};
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_db(dir.path()).unwrap();
+        db.execute("INSERT INTO agents(name, role, kind, status, pane_id) VALUES('gemini-1', 'worker', 'gemini', 'busy', '%missing')", []).unwrap();
+        let tmux = crate::infra::tmux::Tmux::new(None, "missing-tmux-binary".into());
+        for kind in STEER_KINDS {
+            db::post_message(
+                &db,
+                &NewMessage {
+                    from: LEAD,
+                    to: "gemini-1",
+                    kind,
+                    task_id: None,
+                    body: "Wait for the Stop hook",
+                },
+            )
+            .unwrap();
+        }
+        assert!(claim_delivery(&db, &tmux, "gemini-1", true)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            undelivered(&db, "gemini-1").unwrap().len(),
+            STEER_KINDS.len()
+        );
+        assert_eq!(
+            get_agent(&db, "gemini-1").unwrap().unwrap().status,
             AgentStatus::Busy
         );
     }

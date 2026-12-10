@@ -103,15 +103,15 @@ impl ProjectConfig {
         ] {
             if let Some(kind) = value {
                 anyhow::ensure!(
-                    matches!(kind.as_str(), "codex" | "claude"),
-                    "{key} must be codex or claude (got '{kind}')"
+                    matches!(kind.as_str(), "codex" | "claude" | "gemini"),
+                    "{key} must be codex, claude or gemini (got '{kind}')"
                 );
             }
         }
         for kind in self.agents.keys() {
             anyhow::ensure!(
-                matches!(kind.as_str(), "codex" | "claude"),
-                "agents.{kind} is unknown; expected codex or claude"
+                matches!(kind.as_str(), "codex" | "claude" | "gemini"),
+                "agents.{kind} is unknown; expected codex, claude or gemini"
             );
         }
         Ok(())
@@ -122,6 +122,7 @@ impl ProjectConfig {
     pub fn meta_pairs(&self) -> Vec<(&'static str, String)> {
         let codex = self.agents.get("codex");
         let claude = self.agents.get("claude");
+        let gemini = self.agents.get("gemini");
         [
             (
                 "max_workers",
@@ -148,6 +149,8 @@ impl ProjectConfig {
             ("codex_args", codex.and_then(|a| a.args.clone())),
             ("claude_bin", claude.and_then(|a| a.bin.clone())),
             ("claude_worker_args", claude.and_then(|a| a.args.clone())),
+            ("gemini_bin", gemini.and_then(|a| a.bin.clone())),
+            ("gemini_worker_args", gemini.and_then(|a| a.args.clone())),
             ("role_implementer", self.roles.implementer.clone()),
             ("role_reviewer", self.roles.reviewer.clone()),
         ]
@@ -259,12 +262,27 @@ mod tests {
     }
 
     #[test]
+    fn gemini_config_accepts_binary_args_and_roles_and_prints_metadata() {
+        let root = fixture("[agents.gemini]\nbin='custom-gemini'\nargs='-m test'\n[roles]\nimplementer='gemini'\nreviewer='gemini'");
+        let config = load(root.path()).unwrap().unwrap();
+        assert_eq!(
+            config.meta_pairs(),
+            vec![
+                ("gemini_bin", "custom-gemini".into()),
+                ("gemini_worker_args", "-m test".into()),
+                ("role_implementer", "gemini".into()),
+                ("role_reviewer", "gemini".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn invalid_layout_roles_and_agent_names_identify_the_key_and_file() {
         for (source, key) in [
             ("[session]\nlayout = 'grid'", "session.layout"),
-            ("[roles]\nimplementer = 'gemini'", "roles.implementer"),
+            ("[roles]\nimplementer = 'unknown'", "roles.implementer"),
             ("[roles]\nreviewer = 'Claude'", "roles.reviewer"),
-            ("[agents.gemini]\nbin = 'gemini'", "agents.gemini"),
+            ("[agents.unknown]\nbin = 'unknown'", "agents.unknown"),
         ] {
             let root = fixture(source);
             let error = load(root.path()).unwrap_err().to_string();
