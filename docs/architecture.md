@@ -107,6 +107,7 @@ any open status ──cancel_task / stop_worker──► cancelled
 - `request_changes` is limited by `--max-rounds` (3 by default).
 - The lead answering a blocked task with `send_message` (with `task_id`) moves it back to `in_progress`.
 - `cancel_task` frees the worker, discards its uncommitted changes (`git reset --hard <base> && git clean -fd`) so it can be reused, and tells it to stop. The worktree is discarded only while the worker still holds that task. `stop_worker` cancels the worker's open implementation task but keeps its changes. For review tasks, both tools restore the reviewer's worktree before releasing it.
+- Worker stop reasons are stored separately from status in `tasks.stop_reason` / `stop_detail`: `report_done.outcome` is `completed` (default), `partial` (requires remaining work and why, at least 10 characters), or `no_change` (snapshot equals `base_commit`; refused for planners), validated before checks. `report_blocked.reason` stores `blocked:question` (default), `blocked:environment`, or `blocked:scope`; cancellation stores `cancelled`. `request_changes` (including `update_base`) and lead messages that unblock a task clear both fields. Lead messages, task diffs, status/progress and run reports show the reason; partial approval adds a note without refusing. Review verdicts are unchanged.
 - `report_blocked` is accepted only for a task that is assigned, in progress, changes requested or already blocked; a closed task stays closed.
 
 ### Verification and review loop

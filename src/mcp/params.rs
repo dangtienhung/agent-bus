@@ -203,12 +203,57 @@ pub struct ReadInbox {}
 
 pub const READ_INBOX_DESCRIPTION: &str = "Read (and mark as read) your unread messages.";
 
+#[derive(Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum BlockedReason {
+    #[default]
+    Question,
+    Environment,
+    Scope,
+}
+
+impl BlockedReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Question => "question",
+            Self::Environment => "environment",
+            Self::Scope => "scope",
+        }
+    }
+}
+
+#[derive(Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum ReportOutcome {
+    #[default]
+    Completed,
+    Partial,
+    NoChange,
+}
+
+impl ReportOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Partial => "partial",
+            Self::NoChange => "no_change",
+        }
+    }
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub struct ReportBlocked {
     #[schemars(range(min = -9007199254740991_i64, max = 9007199254740991_i64))]
     pub task_id: i64,
     #[schemars(length(min = 5))]
     pub question: String,
+    #[serde(default)]
+    #[schemars(
+        description = "question (default): needs an answer; environment: tool, dependency, permission or network failure you cannot fix; scope: changes outside the brief or a contradiction with the code."
+    )]
+    pub reason: BlockedReason,
 }
 
 pub const REPORT_BLOCKED_DESCRIPTION: &str =
@@ -222,6 +267,17 @@ pub struct ReportDone {
     pub summary: String,
     #[schemars(length(min = 1))]
     pub verification: String,
+    #[serde(default)]
+    #[schemars(
+        description = "completed (default): finished the task; partial: work remains, described in remaining (at least 10 characters); no_change: already satisfied or not reproducible, with no file changes from the task base. Planner tasks cannot use no_change."
+    )]
+    pub outcome: ReportOutcome,
+    #[serde(default)]
+    #[schemars(
+        description = "What is left undone and why; required with at least 10 characters after trimming whitespace for a partial outcome.",
+        with = "String"
+    )]
+    pub remaining: Option<String>,
 }
 
 pub const REPORT_DONE_DESCRIPTION: &str =

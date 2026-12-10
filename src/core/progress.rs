@@ -46,7 +46,7 @@ fn render_progress_at(db: &Db, now: &str) -> anyhow::Result<String> {
         output.push_str(&format!(
             "- #{} [{}] {} → {} (round {})\n",
             task.id,
-            task.status.as_str(),
+            task.status_with_reason(),
             task.title,
             task.worker,
             task.review_round

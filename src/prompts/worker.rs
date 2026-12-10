@@ -12,6 +12,8 @@ pub const WORKER_RULES: &str = r#"Rules for workers:
 - Before changing anything, run the project's tests/check once on the clean worktree. Record pre-existing failures and mention them in report_done.
 - Run the project's tests / type-check when available and fix what you broke.
 - When finished, call `report_done` with: what you changed (files), decisions you made, how you tested, open issues.
+- Use report_done outcome: "partial" with remaining (at least 10 characters explaining what is unfinished and why), or "no_change" when already satisfied / not reproducible and no files changed from the task base (not for planners); otherwise use the default "completed".
+- report_blocked.reason is "question" (default) for an answer, "environment" for a tool/dependency/permission/network failure you cannot fix, or "scope" for work outside the brief or a contradiction with the code.
 - report_done requires `verification`: exact commands you ran and their last output lines. Use real output, never a claim without output.
 - If a requirement is unclear or you need a decision, call `report_blocked` with a precise question, then stop and wait.
 - After reporting, stop and wait. New instructions arrive as "[agent-bus] ..." messages: then call `get_task`

@@ -517,6 +517,9 @@ async fn scenario(h: &Harness) {
     call_err!(worker, "report_done", {"task_id": 1, "summary": "Added sub to app.js, added app.test.js"});
     call_err!(worker, "report_done", {"task_id": 1, "summary": "Added sub to app.js, added app.test.js", "verification": ""});
     fs::write(wt.join("CHECK_FAIL"), "fail\n").unwrap();
+    out = call_err!(worker, "report_done", {"task_id":1,"summary":"Investigated the existing code","verification":"Compared worktree to base","outcome":"no_change"});
+    has!(out, "worktree differs from base_commit");
+    assert_eq!(h.task_status(1), "in_progress");
     out = call_err!(worker, "report_done", {"task_id": 1, "summary": "Added sub to app.js, added app.test.js", "verification": "test ! -e CHECK_FAIL\nexit 1"});
     has!(out, CHECK);
     has!(out, "exit code 1");
@@ -568,7 +571,7 @@ async fn scenario(h: &Harness) {
         cancelled_wait.is_err(),
         "wait must be aborted rather than complete"
     );
-    out = call!(worker, "report_done", {"task_id": 1, "summary": "Added sub to app.js, added app.test.js", "verification": "test ! -e CHECK_FAIL\nexit 0 (no output)"});
+    out = call!(worker, "report_done", {"task_id": 1, "summary": "Added sub to app.js, added app.test.js", "remaining": "Ignore this detail for a completed outcome.", "verification": "test ! -e CHECK_FAIL\nexit 0 (no output)"});
     has!(out, &format!("Bus check `{CHECK}` passed in "));
     has!(out, "Acceptance commands: 2/2 passed.");
     let summary: String = h
@@ -589,7 +592,7 @@ async fn scenario(h: &Harness) {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(summary, message);
+    assert_eq!(message, format!("Outcome: completed\n\n{summary}"));
     h.pane_has(
         &lead_pane,
         "LEAD GOT: [agent-bus] codex-1 finished task #1",
@@ -604,6 +607,15 @@ async fn scenario(h: &Harness) {
     has!(out, "Task #1 \"Add sub\" (codex-1) is done");
     println!("  a cancelled wait_for_tasks did not swallow the task_done event ✓");
     out = call!(lead, "get_task_diff", {"task_id": 1});
+    lacks!(out, "Remaining:");
+    assert!(h
+        .db()
+        .query_row(
+            "SELECT stop_detail IS NULL FROM tasks WHERE id = 1",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
     for needle in [
         "app.test.js",
         "+export const sub",
@@ -688,13 +700,16 @@ async fn scenario(h: &Harness) {
             [json!([{"text":"Slow criterion", "cmd":"sleep 30"}]).to_string()],
         )
         .unwrap();
-    out = call!(slow_worker, "report_done", {"task_id": 1, "summary": "Fixed sub to a - b", "verification": "test ! -e CHECK_FAIL\nexit 0 (no output)"});
+    out = call!(slow_worker, "report_done", {"task_id": 1, "summary": "Fixed sub to a - b", "outcome": "partial", "remaining": "Broader edge-case coverage remains outside this fix.", "verification": "test ! -e CHECK_FAIL\nexit 0 (no output)"});
     let timeout_note = "Bus check `sleep 30` did not finish within 1 s at report_done; it runs again at approve_task.";
     has!(out, timeout_note);
     has!(out, "total 1 s acceptance timeout (0/1 passed)");
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(h.task_status(1), "done");
     let message: String = h.db().query_row("SELECT body FROM messages WHERE kind = 'task_done' AND task_id = 1 ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert!(message.starts_with(
+        "Outcome: partial\nRemaining: Broader edge-case coverage remains outside this fix."
+    ));
     has!(message, timeout_note);
     has!(message, "Acceptance commands run again at approve_task.");
     report_state
@@ -720,7 +735,19 @@ async fn scenario(h: &Harness) {
     step("Lead approve_task → commit + merge into main");
     out = call!(lead, "wait_for_tasks", {"timeout_sec": 5});
     has!(out, "is done");
+    has!(out, "Outcome: partial");
+    out = call!(lead, "list_status");
+    has!(out, "done (partial)");
+    for args in [vec!["status"], vec!["status", "--progress"]] {
+        out = h.sh(h.binary.to_str().unwrap(), &args, &h.repo);
+        has!(out, "done (partial)");
+    }
     out = call!(lead, "get_task_diff", {"task_id": 1});
+    has!(out, "Stop reason: partial");
+    has!(
+        out,
+        "Remaining: Broader edge-case coverage remains outside this fix."
+    );
     for needle in [
         "Comparing: your last review (round 1)",
         "-export const sub = (a, b) => a + b",
@@ -773,6 +800,7 @@ async fn scenario(h: &Harness) {
     );
     fs::remove_file(wt.join("ACCEPTANCE_FAIL")).unwrap();
     out = call!(lead, "approve_task", {"task_id": 1});
+    has!(out, "Note: the worker reported a partial outcome: Broader edge-case coverage remains outside this fix.");
     println!("  {out}");
     has!(out, "merged");
     has!(out, &format!("Check `{CHECK}` passed"));
@@ -906,6 +934,14 @@ async fn scenario(h: &Harness) {
         .unwrap();
     out = call!(lead, "request_changes", {"task_id": 2, "feedback": "Keep both mod and mul.", "update_base": true});
     has!(out, "Sent to codex-1 without using a review round");
+    assert!(h
+        .db()
+        .query_row(
+            "SELECT stop_reason IS NULL AND stop_detail IS NULL FROM tasks WHERE id = 2",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
     lacks!(out, "feedback 4 times");
     let round = |h: &Harness| -> i64 {
         h.db()
@@ -1987,6 +2023,9 @@ async fn review_scenario(h: &Harness) {
         "check must be skipped for plans",
     )
     .unwrap();
+    out = call_err!(same_kind, "report_done", {"task_id":plan_id,"summary":"The existing code already satisfies this","verification":"Read app.js","outcome":"no_change"});
+    has!(out, "planner tasks always produce a plan");
+    assert_eq!(h.task_status(plan_id), "in_progress");
     fs::write(codex_dir.join("planner-stray"), "forbidden edit").unwrap();
     out = call_err!(same_kind, "report_done", {"task_id":plan_id,"summary":"Plan: inspect app.js, then add independent tests.","verification":"Read app.js and reviewed the exports."});
     has!(out, "discarded back to the plan snapshot");
@@ -2060,6 +2099,30 @@ async fn review_scenario(h: &Harness) {
     assert_eq!(read(h.repo.join("app.js")), production_before);
     assert!(h.repo.join("role.test.mjs").is_file());
 
+    step("A clean tester can report no_change without changing the real index");
+    call!(lead, "delegate_task", {"role":"tester","worker":"codex-2","title":"Verify existing coverage","brief":"Verify the existing subtraction test already covers positive inputs; make no changes if satisfied."});
+    let unchanged_id: i64 = h.agent("codex-2", "current_task").unwrap().parse().unwrap();
+    call!(same_kind, "get_task");
+    let index_path = h.sh("git", &["rev-parse", "--git-path", "index"], &codex_dir);
+    let index_path = codex_dir.join(index_path.trim());
+    let index = fs::read(&index_path).unwrap();
+    call!(same_kind, "report_done", {"task_id":unchanged_id,"summary":"Existing subtraction coverage already satisfies the task.","verification":"node role.test.mjs: passed.","outcome":"no_change","remaining":"Ignore this detail for a no_change outcome."});
+    assert_eq!(fs::read(index_path).unwrap(), index);
+    assert_eq!(h.task_status(unchanged_id), "done");
+    out = call!(lead, "get_task_diff", {"task_id":unchanged_id});
+    has!(out, "Stop reason: no_change");
+    lacks!(out, "Remaining:");
+    assert!(h
+        .db()
+        .query_row(
+            "SELECT stop_detail IS NULL FROM tasks WHERE id = ?",
+            [unchanged_id],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
+    has!(out, "(empty patch)");
+    call!(lead, "approve_task", {"task_id":unchanged_id});
+
     for action in ["cancel_task", "stop_worker"] {
         call!(lead, "delegate_task", {"role":"planner","worker":"codex-2","title":"Cancelled planning","brief":"Inspect the code without making changes, then wait for cancellation."});
         let id: i64 = h.agent("codex-2", "current_task").unwrap().parse().unwrap();
@@ -2075,6 +2138,14 @@ async fn review_scenario(h: &Harness) {
         };
         tool(&lead, action, args, false).await;
         assert_eq!(h.task_status(id), "cancelled");
+        assert_eq!(
+            h.db()
+                .query_row("SELECT stop_reason FROM tasks WHERE id = ?", [id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap(),
+            "cancelled"
+        );
         assert_eq!(h.agent("codex-2", "current_task"), None);
         assert_eq!(
             h.sh("git", &["branch", "--show-current"], &codex_dir)

@@ -518,8 +518,8 @@ impl BusServer {
             let c = ctx()?;
             let t = require_task(a.task_id)?;
             if t.kind.as_deref() == Some("plan") {
-                return Ok(text(format!("Task #{} \"{}\": worker {}, status {}, round {}\nPlanner tasks are read-only; no diff or merge check.\n\nPlan:\n{}{}",
-                    t.id, t.title, t.worker, t.status.as_str(), t.review_round,
+                return Ok(text(format!("Task #{} \"{}\": worker {}, status {}, round {}{}\nPlanner tasks are read-only; no diff or merge check.\n\nPlan:\n{}{}",
+                    t.id, t.title, t.worker, t.status.as_str(), t.review_round, t.stop_description(),
                     t.summary.as_deref().unwrap_or("(not reported yet)"),
                     acceptance_section("Acceptance criteria", &crate::core::acceptance::parse(t.acceptance.as_deref())?))));
             }
@@ -565,7 +565,7 @@ impl BusServer {
             let overlaps = overlap_warnings(others, &d.files);
             let independent = crate::core::reviews::section(&task_reviews(&c.db(), t.id)?, &tree)?;
             let head = format!(
-                "Task #{} \"{}\": worker {}, status {}, round {}\nWorktree (read files / run \
+                "Task #{} \"{}\": worker {}, status {}, round {}{}\nWorktree (read files / run \
                 tests here): {}\nComparing: {}\n{}{}\n\nWorker summary:\n{}\n\nChanged files \
                 ({}):\n{}{}{}",
                 t.id,
@@ -573,6 +573,7 @@ impl BusServer {
                 t.worker,
                 t.status.as_str(),
                 t.review_round,
+                t.stop_description(),
                 worktree,
                 label,
                 merge.line,
@@ -707,6 +708,8 @@ impl BusServer {
                     t.id,
                     &TaskUpdate {
                         status: Some(TaskStatus::ChangesRequested),
+                        stop_reason: Some(None),
+                        stop_detail: Some(None),
                         feedback: Some(Some(a.feedback.clone())),
                         review_round: Some(round),
                         stall_nudges: Some(0),
@@ -787,6 +790,7 @@ impl BusServer {
                     a.rationale.as_deref().unwrap_or_default(), Some(("none", false))) {
                     note.push_str(&format!("\nPlan accepted, but writing the review decision log failed: {error}."));
                 }
+                note.push_str(&plan.partial_approval_note());
                 return Ok(text(note));
             }
             if a.merge {
@@ -993,6 +997,7 @@ impl BusServer {
                 );
                 set_current_task(&db, &t.worker, None)?;
             }
+            note.push_str(&t.partial_approval_note());
             Ok(text(format!(
                 "Task #{} → {}. {}",
                 t.id,
@@ -1117,7 +1122,12 @@ fn wait_report(tasks: &[Task], inbox: &[Message], timeout_sec: i64, stopped: &[i
                 t.id,
                 t.title,
                 t.worker,
-                t.summary.as_deref().unwrap_or("(none)")
+                inbox
+                    .iter()
+                    .rev()
+                    .find(|m| m.task_id == Some(t.id) && m.kind == "task_done")
+                    .map(|m| m.body.as_str())
+                    .unwrap_or_else(|| t.summary.as_deref().unwrap_or("(none)"))
             ));
         } else if t.status == TaskStatus::Blocked && fresh(t, "task_blocked") {
             let question = inbox
@@ -1434,6 +1444,8 @@ mod tests {
             review_of: None,
             reviewed_tree: None,
             review_result: None,
+            stop_reason: None,
+            stop_detail: None,
             acceptance: None,
             id: 1,
             title: "Example".into(),

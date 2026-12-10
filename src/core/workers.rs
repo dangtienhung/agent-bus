@@ -628,6 +628,8 @@ pub fn stop_worker(name: &str, remove_wt: bool) -> anyhow::Result<String> {
             t.id,
             &TaskUpdate {
                 status: Some(TaskStatus::Cancelled),
+                stop_reason: Some(Some("cancelled".into())),
+                stop_detail: Some(None),
                 ..Default::default()
             },
         )?;

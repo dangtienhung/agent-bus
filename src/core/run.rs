@@ -23,17 +23,18 @@ pub fn render_report(db: &Db, dir: &Path, status: &str, summary: &str) -> anyhow
     let duration = seconds
         .map(|s| format!("{} min {} sec", s / 60, s % 60))
         .unwrap_or_else(|| "unknown".into());
-    let mut report = format!("# Run report\n\n## Goal\n{goal}\n\nStatus: {status}\nDuration: {duration}\n\n## Summary\n{summary}\n\n## Tasks\n\n| ID | Title | Worker | Status | Review rounds |\n|---|---|---|---|---|\n");
+    let mut report = format!("# Run report\n\n## Goal\n{goal}\n\nStatus: {status}\nDuration: {duration}\n\n## Summary\n{summary}\n\n## Tasks\n\n| ID | Title | Worker | Status | Outcome | Review rounds |\n|---|---|---|---|---|---|\n");
     let mut counts = BTreeMap::new();
     for task in db::list_tasks(db, &TaskQuery::default())? {
         *counts.entry(task.status.as_str()).or_insert(0) += 1;
         let title = task.title.replace('|', "\\|").replace(['\n', '\r'], " ");
         report.push_str(&format!(
-            "| #{} | {} | {} | {} | {} |\n",
+            "| #{} | {} | {} | {} | {} | {} |\n",
             task.id,
             title,
             task.worker,
             task.status.as_str(),
+            task.stop_reason.as_deref().unwrap_or_default(),
             task.review_round
         ));
     }
@@ -383,7 +384,7 @@ mod tests {
             "Status: succeeded",
             "Duration: 2 min",
             "All work is complete",
-            "| #1 | Safe \\| command output | codex-1 | merged | 2 |",
+            "| #1 | Safe \\| command output | codex-1 | merged |  | 2 |",
             "Counts by status: merged: 1",
             "Approved: 1",
             "Changes requested: 1",

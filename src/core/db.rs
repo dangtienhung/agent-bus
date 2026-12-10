@@ -110,6 +110,8 @@ pub struct Task {
     pub review_of: Option<i64>,
     pub reviewed_tree: Option<String>,
     pub review_result: Option<String>,
+    pub stop_reason: Option<String>,
+    pub stop_detail: Option<String>,
     pub acceptance: Option<String>,
     pub id: i64,
     pub title: String,
@@ -139,6 +141,41 @@ pub struct Message {
 }
 
 impl Task {
+    pub fn status_with_reason(&self) -> String {
+        match self.stop_reason.as_deref() {
+            Some(reason) if !matches!(reason, "completed" | "cancelled") => format!(
+                "{} ({})",
+                self.status.as_str(),
+                reason.strip_prefix("blocked:").unwrap_or(reason)
+            ),
+            _ => self.status.as_str().into(),
+        }
+    }
+
+    pub fn stop_description(&self) -> String {
+        self.stop_reason
+            .as_ref()
+            .map(|reason| {
+                let mut description = format!("\nStop reason: {reason}");
+                if let Some(detail) = &self.stop_detail {
+                    description.push_str(&format!("\nRemaining: {detail}"));
+                }
+                description
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn partial_approval_note(&self) -> String {
+        if self.stop_reason.as_deref() == Some("partial") {
+            format!(
+                "\nNote: the worker reported a partial outcome: {}",
+                self.stop_detail.as_deref().unwrap_or_default()
+            )
+        } else {
+            String::new()
+        }
+    }
+
     pub fn is_read_only(&self) -> bool {
         matches!(self.kind.as_deref(), Some("review" | "plan"))
     }
@@ -164,6 +201,8 @@ pub struct TaskUpdate {
     pub review_of: Option<i64>,
     pub reviewed_tree: Option<String>,
     pub review_result: Option<String>,
+    pub stop_reason: Option<Option<String>>,
+    pub stop_detail: Option<Option<String>>,
     pub status: Option<TaskStatus>,
     pub base_commit: Option<String>,
     pub summary: Option<Option<String>>,
@@ -218,6 +257,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   review_of INTEGER,
   reviewed_tree TEXT,
   review_result TEXT,
+  stop_reason TEXT,
+  stop_detail TEXT,
   acceptance TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -244,6 +285,8 @@ const COLUMNS_ADDED: &[(&str, &str, &str)] = &[
     ("tasks", "review_of", "INTEGER"),
     ("tasks", "reviewed_tree", "TEXT"),
     ("tasks", "review_result", "TEXT"),
+    ("tasks", "stop_reason", "TEXT"),
+    ("tasks", "stop_detail", "TEXT"),
 ];
 
 /// $AGENT_BUS_DIR or the error "AGENT_BUS_DIR is not set. Start agents through `agent-bus up`."
@@ -383,6 +426,14 @@ pub fn update_task(db: &Db, id: i64, u: &TaskUpdate) -> anyhow::Result<()> {
             fields.push((name, value.clone().into()));
         }
     }
+    for (name, value) in [
+        ("stop_reason", &u.stop_reason),
+        ("stop_detail", &u.stop_detail),
+    ] {
+        if let Some(value) = value {
+            fields.push((name, value.clone().map(Value::Text).unwrap_or(Value::Null)));
+        }
+    }
     if let Some(value) = u.review_of {
         fields.push(("review_of", value.into()));
     }
@@ -451,6 +502,8 @@ pub fn resume_after_lead_message(db: &Db, to: &str, task_id: Option<i64>) -> any
             t.id,
             &TaskUpdate {
                 status: unblock.then_some(TaskStatus::InProgress),
+                stop_reason: unblock.then_some(None),
+                stop_detail: unblock.then_some(None),
                 stall_nudges: Some(0),
                 ..Default::default()
             },
@@ -644,6 +697,8 @@ fn task_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         review_of: row.get("review_of")?,
         reviewed_tree: row.get("reviewed_tree")?,
         review_result: row.get("review_result")?,
+        stop_reason: row.get("stop_reason")?,
+        stop_detail: row.get("stop_detail")?,
         acceptance: row.get("acceptance")?,
         id: row.get("id")?,
         title: row.get("title")?,
@@ -970,7 +1025,7 @@ mod tests {
     }
 
     #[test]
-    fn migrate_adds_review_tree_to_an_old_database() {
+    fn migrate_adds_review_and_stop_fields_to_an_old_database() {
         let dir = tempfile::tempdir().unwrap();
         let old = Connection::open(dir.path().join("bus.db")).unwrap();
         old.execute_batch("CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, brief TEXT NOT NULL,
@@ -987,6 +1042,8 @@ mod tests {
                 && old_task.review_of.is_none()
                 && old_task.reviewed_tree.is_none()
                 && old_task.review_result.is_none()
+                && old_task.stop_reason.is_none()
+                && old_task.stop_detail.is_none()
         );
         update_task(
             &db,
@@ -996,6 +1053,8 @@ mod tests {
                 review_of: Some(42),
                 reviewed_tree: Some("snapshot".into()),
                 review_result: Some("{}".into()),
+                stop_reason: Some(Some("partial".into())),
+                stop_detail: Some(Some("More coverage is needed.".into())),
                 status: Some(TaskStatus::Reviewed),
                 ..Default::default()
             },
@@ -1008,6 +1067,23 @@ mod tests {
         assert_eq!(migrated.review_of, Some(42));
         assert_eq!(migrated.reviewed_tree.as_deref(), Some("snapshot"));
         assert_eq!(migrated.review_result.as_deref(), Some("{}"));
+        assert_eq!(migrated.stop_reason.as_deref(), Some("partial"));
+        assert_eq!(
+            migrated.stop_detail.as_deref(),
+            Some("More coverage is needed.")
+        );
+        update_task(
+            &db,
+            1,
+            &TaskUpdate {
+                stop_reason: Some(None),
+                stop_detail: Some(None),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cleared = get_task(&db, 1).unwrap().unwrap();
+        assert!(cleared.stop_reason.is_none() && cleared.stop_detail.is_none());
         assert_eq!(migrated.status, TaskStatus::Reviewed);
         assert!(!OPEN_TASK_STATUSES.contains(&migrated.status));
         assert!(!WORKING_TASK_STATUSES.contains(&migrated.status));

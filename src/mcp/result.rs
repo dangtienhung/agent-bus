@@ -29,7 +29,7 @@ pub fn fmt_task(t: &Task) -> String {
     format!(
         "#{} [{}] {} → {} (review round {})",
         t.id,
-        t.status.as_str(),
+        t.status_with_reason(),
         t.title,
         t.worker,
         t.review_round
@@ -118,11 +118,13 @@ mod tests {
     use super::*;
     #[test]
     fn formatters_and_tool_errors() {
-        let task = Task {
+        let mut task = Task {
             kind: None,
             review_of: None,
             reviewed_tree: None,
             review_result: None,
+            stop_reason: None,
+            stop_detail: None,
             acceptance: None,
             id: 7,
             title: "Title".into(),
@@ -142,6 +144,24 @@ mod tests {
             fmt_task(&task),
             "#7 [done] Title → codex-1 (review round 2)"
         );
+        for (status, reason, expected) in [
+            (TaskStatus::Done, "completed", "done"),
+            (TaskStatus::Merged, "completed", "merged"),
+            (TaskStatus::Approved, "completed", "approved"),
+            (TaskStatus::Cancelled, "cancelled", "cancelled"),
+            (TaskStatus::Done, "partial", "done (partial)"),
+            (TaskStatus::Done, "no_change", "done (no_change)"),
+            (
+                TaskStatus::Blocked,
+                "blocked:environment",
+                "blocked (environment)",
+            ),
+        ] {
+            task.status = status;
+            task.stop_reason = Some(reason.into());
+            assert_eq!(task.status_with_reason(), expected);
+            assert!(fmt_task(&task).contains(&format!("[{expected}]")));
+        }
         assert_eq!(fmt_messages(&[]), "(no unread messages)");
         let mut message = Message {
             id: 1,
