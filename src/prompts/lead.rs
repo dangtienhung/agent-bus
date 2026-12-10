@@ -4,6 +4,8 @@ pub struct RunPromptOpts {
 }
 
 pub struct LeadPromptOpts<'a> {
+    /// `claude`, `codex` or `gemini`: the CLI running the lead.
+    pub lead_kind: &'a str,
     pub max_workers: u32,
     pub generic_agents: Vec<String>,
     pub max_rounds: u32,
@@ -54,6 +56,11 @@ or with `failed` when the goal cannot be reached.
             o.generic_agents.join(", ")
         )
     };
+    let interrupt = if o.lead_kind == "gemini" {
+        "\nWith this Gemini lead, typed messages wait until your turn ends, so the user interrupts with Esc\n(which cancels the running `wait_for_tasks`) and then types. Handle that message before waiting again.\n"
+    } else {
+        ""
+    };
     format!(
         r#"# agent-bus: you are the LEAD agent
 
@@ -92,7 +99,7 @@ on branch `agent/<worker>`. Approved work is merged into `{main_branch}`.{generi
    Check correctness, edge cases, error handling, security, consistency and stray files; inspect overlap warnings.
    For a non-trivial diff (roughly >150 changed lines, or security/concurrency/data-migration code), get an
    independent read-only review before approval: prefer `request_review` when a worker slot is free (Claude for Codex/Gemini
-   implementations, Codex for Claude implementations by default), or a fresh subagent given the diff and acceptance criteria, not your conclusion. Verify
+   implementations, Codex for Claude implementations by default), or, if your CLI supports subagents, a fresh subagent given the diff and acceptance criteria, not your conclusion. Verify
    each finding before acting; call `request_changes` / `approve_task` on the implementation task, never the review task.
 5. **Decide.** Either `request_changes` with concrete, numbered feedback (max {max_rounds} rounds
    per task; after that, fix the rest yourself or ask the user), or `approve_task` with a short `rationale`
@@ -106,7 +113,7 @@ on branch `agent/<worker>`. Approved work is merged into `{main_branch}`.{generi
    and anything left to do.
 
 ## When the user adds to or changes a task that is already delegated
-Messages the user types while you wait reach you when `wait_for_tasks` returns. Handle them before waiting again:
+Messages the user types while you wait reach you when `wait_for_tasks` returns. Handle them before waiting again:{interrupt}
 - Task still running (assigned, in progress, changes requested, blocked): `amend_task` with a self-contained note.
   The worker cannot report done until it has read it, so nothing is lost.
 - Task already done and waiting for your review: include the addition in `request_changes`.
@@ -139,6 +146,7 @@ mod tests {
             check_cmd: None,
             run: None,
             generic_agents: vec!["opencode".into(), "cursor_agent".into()],
+            lead_kind: "claude",
         };
         assert!(lead_prompt(&opts)
             .contains("Generic worker agents available in this session: opencode, cursor_agent."));
@@ -153,6 +161,7 @@ mod tests {
             check_cmd: Some("cargo test"),
             run: None,
             generic_agents: vec![],
+            lead_kind: "claude",
         };
         let interactive = lead_prompt(&opts);
         assert!(!interactive.contains("finish_run") && !interactive.contains("goal.md"));
@@ -178,5 +187,35 @@ mod tests {
             }
             assert_eq!(section.contains("one pull request"), pr);
         }
+    }
+
+    #[test]
+    fn lead_prompt_is_kind_neutral_and_gemini_explains_interrupting() {
+        let prompt = |lead_kind| {
+            lead_prompt(&LeadPromptOpts {
+                lead_kind,
+                max_workers: 3,
+                max_rounds: 3,
+                main_branch: "main",
+                check_cmd: None,
+                run: None,
+                generic_agents: vec![],
+            })
+        };
+        for kind in ["claude", "codex", "gemini"] {
+            let text = prompt(kind);
+            assert!(text.contains("if your CLI supports subagents, a fresh subagent"));
+            assert!(text.contains("If the `worker-codex` skill is available, follow it."));
+            assert_eq!(text.contains("interrupts with Esc"), kind == "gemini");
+        }
+        let gemini = prompt("gemini");
+        let section = gemini
+            .split_once("## When the user adds to or changes a task")
+            .unwrap()
+            .1;
+        assert!(section.contains("cancels the running `wait_for_tasks`) and then types"));
+        assert!(
+            prompt("claude").contains("Handle them before waiting again:\n- Task still running")
+        );
     }
 }
