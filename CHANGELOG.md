@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
 ### Added
 
 - Independent read-only reviewer workers: `request_review` snapshots a done implementation into a different worker's detached worktree; `report_review` stores structured findings, marks the review `reviewed`, logs verdict/counts and notifies the lead. Reviewer kind selection is `agent` > named worker's kind > `roles.reviewer` > opposite implementer kind. Edits are refused/discarded at reporting; report/cancel/stop restore the reviewer worktree, and detached or wrong-branch workers cannot be reused. `get_task_diff` shows latest open/completed reviews and stale-snapshot notes, ignoring cancellations; the lead still decides on the implementation task.
@@ -24,7 +26,6 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Changed
 
 - Merged approvals, accepted plans and `down` now remove worker worktrees and merged branches when clean and free of open tasks; approval also cleans up idle reviewers. Freed worker names are reused. Set `[session] keep_worktrees = true`, `AGENT_BUS_KEEP_WORKTREES=1` or `down --keep-worktrees` to keep build caches; `down --remove-worktrees` still forces removal.
-
 - `request_changes` with `update_base: true` no longer uses a review round and is allowed after the `max_rounds` limit: moving the work onto a main branch that moved is not review feedback. `get_task` shows such feedback as "Feedback from the lead" when the task has no review round yet.
 - `approve_task` moves the worker's changes onto the main branch first when it moved and the change merges cleanly (git ≥ 2.38), so the project check and acceptance commands run on the tree that is merged. Two tasks that pass alone but break together are no longer merged. A failed check then leaves the worktree on the new base; if the main branch moves again while the checks run, nothing is committed.
 
@@ -94,6 +95,7 @@ First release.
 - `approve_task` refuses to merge when the main repo is no longer on the branch `agent-bus up` started on.
 - `delegate_task` cleans up the new worktree, branch and task when the worker's pane cannot be opened.
 
-[Unreleased]: https://github.com/dangtienhung/agent-bus/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/dangtienhung/agent-bus/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/dangtienhung/agent-bus/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/dangtienhung/agent-bus/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/dangtienhung/agent-bus/releases/tag/v0.1.0
