@@ -154,11 +154,19 @@ impl BusServer {
     #[tool(description = DELEGATE_TASK_DESCRIPTION)]
     async fn delegate_task(&self, Parameters(a): Parameters<DelegateTask>) -> CallToolResult {
         safe(async {
+            let requested_kind = a.agent.as_deref().filter(|s| !s.is_empty())
+                .map(crate::core::adapters::AgentKind::parse).transpose()?;
+            let kind = requested_kind.unwrap_or(crate::core::adapters::AgentKind::Codex);
             let c = ctx()?;
             let (agent_name, base, launch) =
                 if let Some(worker) = a.worker.as_ref().filter(|s| !s.is_empty()) {
                     let agent = get_agent(&c.db(), worker)?
                         .ok_or_else(|| anyhow::anyhow!("No worker named '{worker}'."))?;
+                    anyhow::ensure!(
+                        requested_kind.is_none_or(|kind| kind.matches(&agent)),
+                        "Worker {worker} is not a {} worker.",
+                        kind.as_str()
+                    );
                     let reuse = reusable(&agent);
                     if !reuse.ok {
                         return Ok(fail(format!(
@@ -168,28 +176,39 @@ impl BusServer {
                     }
                     let base = refresh_worktree(&agent)?;
                     (agent.name, base, "")
-                } else if let Some(idle) = active_workers()?.into_iter().find(|a| reusable(a).ok) {
+                } else if let Some(idle) = active_workers()?
+                    .into_iter()
+                    .find(|a| kind.matches(a) && reusable(a).ok)
+                {
                     let base = refresh_worktree(&idle)?;
                     (idle.name, base, "")
                 } else {
-                    if active_workers()?.len() >= c.max_workers as usize {
+                    let workers = active_workers()?;
+                    if workers.len() >= c.max_workers as usize {
+                        let idle = workers.iter().filter(|a| !kind.matches(a) && reusable(a).ok).collect::<Vec<_>>();
+                        if let Some(other) = idle.first() {
+                            let other_kind = other.kind.as_deref().unwrap_or("codex");
+                            let names = idle.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+                            return Ok(fail(format!(
+                                "All {} worker slots are used (idle {other_kind} workers: {names}). Stop one with stop_worker to start a {} worker, or delegate with agent \"{other_kind}\".",
+                                c.max_workers, kind.as_str()
+                            )));
+                        }
                         return Ok(fail(format!(
                             "All {} workers are busy. Wait (wait_for_tasks) or stop a worker.",
                             c.max_workers
                         )));
                     }
                     let mut stopped = list_agents(&c.db())?;
-                    stopped.sort_by_key(|a| {
-                        a.name
-                            .strip_prefix(WORKER_PREFIX)
-                            .and_then(|n| n.parse::<u64>().ok())
-                            .unwrap_or(u64::MAX)
-                    });
-                    if let Some(agent) = stopped.into_iter().find(revivable) {
+                    stopped.sort_by_key(|a| worker_number(&a.name));
+                    if let Some(agent) = stopped
+                        .into_iter()
+                        .find(|a| kind.matches(a) && revivable(a))
+                    {
                         let base = refresh_worktree(&agent)?;
                         (agent.name, base, " (restarted worker)")
                     } else {
-                        let (agent, base) = prepare_worker()?;
+                        let (agent, base) = prepare_worker(kind)?;
                         (agent.name, base, " (new worker)")
                     }
                 };
@@ -221,6 +240,9 @@ impl BusServer {
                     .ok_or_else(|| anyhow::anyhow!("No worker named '{agent_name}'."))?;
                 if let Err(error) = launch_worker(&agent) {
                     stop_worker(&agent_name, launch == " (new worker)")?;
+                    if launch == " (new worker)" {
+                        crate::core::adapters::remove_launch_files(&c.dir, &agent_name)?;
+                    }
                     return Err(error);
                 }
             } else {

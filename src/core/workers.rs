@@ -6,15 +6,21 @@ use crate::core::{
     },
     delivery::LEAD,
 };
-use crate::infra::{
-    git,
-    shell::{shq, toml_str},
-};
-use crate::prompts::worker::worker_start_prompt;
+use crate::infra::{git, shell::shq};
 use rusqlite::{params, Transaction, TransactionBehavior};
 use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
 
-pub const WORKER_PREFIX: &str = "codex-";
+use super::adapters::{self, worktree, AgentKind};
+#[cfg(test)]
+use super::adapters::{codex_overrides, worker_script};
+#[cfg(test)]
+use crate::prompts::worker::worker_start_prompt;
+
+pub fn worker_number(name: &str) -> u64 {
+    name.rsplit_once('-')
+        .and_then(|(_, n)| n.parse().ok())
+        .unwrap_or(u64::MAX)
+}
 pub const DEFAULT_TASK_BUDGET_MIN: i64 = 60;
 pub fn branch_for(name: &str) -> String {
     format!("agent/{name}")
@@ -44,146 +50,47 @@ pub fn active_workers() -> anyhow::Result<Vec<Agent>> {
     Ok(workers)
 }
 
-fn next_name(c: &Ctx) -> anyhow::Result<String> {
+fn next_name(c: &Ctx, kind: AgentKind) -> anyhow::Result<String> {
     for n in 1_u64.. {
-        let name = format!("{WORKER_PREFIX}{n}");
+        let name = format!("{}-{n}", kind.as_str());
         let dir = paths(&c.dir).worktrees.join(&name);
-        if db::get_agent(&c.db(), &name)?.is_none()
-            && !git::branch_exists(&c.root, &branch_for(&name))
-            && !dir.exists()
-        {
+        let registered = db::get_agent(&c.db(), &name)?.is_some();
+        if !registered && !git::branch_exists(&c.root, &branch_for(&name)) && !dir.exists() {
             return Ok(name);
         }
     }
     unreachable!("worker names exhausted")
 }
 
-pub fn prepare_worker() -> anyhow::Result<(Agent, String)> {
+pub fn prepare_worker(kind: AgentKind) -> anyhow::Result<(Agent, String)> {
     let c = ctx()?;
-    let name = next_name(c)?;
+    let name = next_name(c, kind)?;
     let branch = branch_for(&name);
     let dir = paths(&c.dir).worktrees.join(&name);
     let base = git::head(&c.root)?;
     fs::create_dir_all(paths(&c.dir).worktrees)?;
     git::add_worktree(&c.root, &dir, &branch, &base)?;
     let db = c.db();
-    db.execute("INSERT INTO agents(name, role, worktree, branch, status) VALUES(?, 'worker', ?, ?, 'busy')", params![name, dir.to_string_lossy(), branch])?;
+    db.execute("INSERT INTO agents(name, role, worktree, branch, status, kind) VALUES(?, 'worker', ?, ?, 'busy', ?)", params![name, dir.to_string_lossy(), branch, kind.as_str()])?;
     let agent =
         db::get_agent(&db, &name)?.ok_or_else(|| anyhow::anyhow!("No worker named '{name}'."))?;
     Ok((agent, base))
 }
 
-/// Process-local Codex overrides; all session values are supplied by the caller.
-pub fn codex_overrides(
-    agent: &Agent,
-    bus_dir: &Path,
-    cli: &str,
-    path_env: &str,
-    trust: bool,
-) -> Vec<String> {
-    let env = format!(
-        "{{AGENT_NAME={},AGENT_BUS_DIR={},PATH={}}}",
-        toml_str(&agent.name),
-        toml_str(&bus_dir.to_string_lossy()),
-        toml_str(path_env)
-    );
-    let mut overrides = vec![
-        format!("mcp_servers.agent_bus.command={}", toml_str(cli)),
-        "mcp_servers.agent_bus.args=[\"mcp\"]".into(),
-        format!("mcp_servers.agent_bus.env={env}"),
-        "mcp_servers.agent_bus.startup_timeout_sec=30".into(),
-        "mcp_servers.agent_bus.tool_timeout_sec=300".into(),
-        "mcp_servers.agent_bus.default_tools_approval_mode=\"approve\"".into(),
-        format!(
-            "notify=[{}]",
-            [cli, "hook", "codex-notify", "--agent", &agent.name]
-                .into_iter()
-                .map(toml_str)
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-    ];
-    if trust {
-        overrides.push(format!(
-            "projects={{{}={{trust_level=\"trusted\"}}}}",
-            toml_str(agent.worktree.as_deref().unwrap_or_default())
-        ));
-    }
-    overrides
-}
-
-fn worktree(agent: &Agent) -> anyhow::Result<&Path> {
-    agent
-        .worktree
-        .as_deref()
-        .map(Path::new)
-        .ok_or_else(|| anyhow::anyhow!("Worker '{}' has no worktree.", agent.name))
-}
-
-fn worker_script(
-    agent: &Agent,
-    bus_dir: &Path,
-    cli: &str,
-    codex_bin: &str,
-    codex_args: &str,
-    path_env: &str,
-    trust: bool,
-) -> anyhow::Result<String> {
-    let wt = worktree(agent)?.to_string_lossy();
-    let mut command = vec![shq(codex_bin), codex_args.into(), "-C".into(), shq(&wt)];
-    for value in codex_overrides(agent, bus_dir, cli, path_env, trust) {
-        command.extend(["-c".into(), shq(&value)]);
-    }
-    command.push(shq(&worker_start_prompt(&agent.name)));
-    let command = command
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" \\\n  ");
-    let name = &agent.name;
-    let dir = shq(&bus_dir.to_string_lossy());
-    let wt = shq(&wt);
-    let stopped = format!("{} mark-stopped {}", shq(cli), shq(name));
-    Ok(format!(
-        r#"#!/usr/bin/env bash
-# Generated by agent-bus: worker {name}
-cd {wt}
-export AGENT_BUS_DIR={dir}
-{command}
-status=$?
-{stopped} >/dev/null 2>&1
-echo
-echo "[agent-bus] {name} exited (exit $status). The pane is kept so you can read its log."
-exec "${{SHELL:-bash}}"
-"#
-    ))
-}
-
 pub fn launch_worker(agent: &Agent) -> anyhow::Result<String> {
     let c = ctx()?;
-    let (cli, codex_bin, codex_args, path_env, trust, target, layout, session) = {
+    let (script, target, layout, session) = {
         let db = c.db();
+        let cli = db::require_meta(&db, "cli")?;
+        let path_env = db::get_meta(&db, "path_env")?
+            .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
         (
-            db::require_meta(&db, "cli")?,
-            db::get_meta(&db, "codex_bin")?.unwrap_or_else(|| "codex".into()),
-            db::get_meta(&db, "codex_args")?.unwrap_or_default(),
-            db::get_meta(&db, "path_env")?
-                .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default()),
-            db::get_meta(&db, "codex_trust")?.as_deref().unwrap_or("1") == "1",
+            adapters::launch_files(&db, agent, &c.dir, &cli, &path_env)?,
             db::get_meta(&db, "lead_pane")?,
             db::get_meta(&db, "layout")?.unwrap_or_else(|| "split".into()),
             db::get_meta(&db, "session")?,
         )
     };
-    let script = worker_script(
-        agent,
-        &c.dir,
-        &cli,
-        &codex_bin,
-        &codex_args,
-        &path_env,
-        trust,
-    )?;
     fs::create_dir_all(paths(&c.dir).run)?;
     let file = paths(&c.dir).run.join(format!("{}.sh", agent.name));
     fs::OpenOptions::new()
@@ -274,10 +181,15 @@ pub fn restart_worker(name: &str, codex_args: Option<&str>) -> anyhow::Result<St
     };
     let pane = launch_worker(&agent)?;
     Ok(format!(
-        "Restarted {name} in pane {pane} (same worktree, branch {}). {}",
+        "Restarted {name} in pane {pane} (same worktree, branch {}). {}{}",
         agent.branch.as_deref().unwrap_or_default(),
         task.map(|t| format!("It will pick up task #{}.", t.id))
-            .unwrap_or_else(|| "It has no task.".into())
+            .unwrap_or_else(|| "It has no task.".into()),
+        if codex_args.is_some() && AgentKind::Claude.matches(&agent) {
+            " (codex_args applies to codex workers only)"
+        } else {
+            ""
+        }
     ))
 }
 
@@ -605,6 +517,7 @@ mod tests {
 
     fn agent() -> Agent {
         Agent {
+            kind: None,
             name: "codex-1".into(),
             role: "worker".into(),
             pane_id: None,

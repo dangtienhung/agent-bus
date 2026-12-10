@@ -1,12 +1,9 @@
+use super::worker::{prefix, turn_end};
 use crate::core::{
     context::ctx,
-    db::{self, NewMessage, TaskUpdate, WORKING_TASK_STATUSES},
-    delivery::{deliver, BUS, LEAD},
+    delivery::{deliver, LEAD},
 };
-use rusqlite::params;
 use serde_json::Value;
-
-const MAX_REMINDERS: i64 = 2;
 
 fn js_string(value: &Value) -> String {
     match value {
@@ -42,10 +39,6 @@ fn js_string(value: &Value) -> String {
     }
 }
 
-fn prefix(s: &str, length: usize) -> String {
-    String::from_utf16_lossy(&s.encode_utf16().take(length).collect::<Vec<_>>())
-}
-
 pub async fn codex_notify(agent: &str, payload: &str) -> anyhow::Result<()> {
     let Ok(data) = serde_json::from_str::<Value>(payload) else {
         return Ok(());
@@ -57,74 +50,15 @@ pub async fn codex_notify(agent: &str, payload: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     let c = ctx()?;
-    let notify_lead = {
-        let db = c.db();
-        let Some(a) = db::get_agent(&db, agent)? else {
-            return Ok(());
-        };
-        let last = prefix(
-            &data
-                .get("last-assistant-message")
-                .filter(|v| !v.is_null())
-                .map(js_string)
-                .unwrap_or_default(),
-            2000,
-        );
-        db.execute("UPDATE agents SET status = 'idle', last_output = ?, updated_at = datetime('now') WHERE name = ?", params![last, agent])?;
-        let task = a
-            .current_task
-            .filter(|id| *id != 0)
-            .map(|id| db::get_task(&db, id))
-            .transpose()?
-            .flatten();
-        let pending_undelivered = !db::undelivered(&db, agent)?.is_empty();
-        let mut notify_lead = false;
-        if let Some(t) =
-            task.filter(|t| WORKING_TASK_STATUSES.contains(&t.status) && !pending_undelivered)
-        {
-            if t.stall_nudges < MAX_REMINDERS {
-                db::update_task(
-                    &db,
-                    t.id,
-                    &TaskUpdate {
-                        stall_nudges: Some(t.stall_nudges + 1),
-                        ..Default::default()
-                    },
-                )?;
-                db::post_message(
-                    &db,
-                    &NewMessage {
-                        from: BUS,
-                        to: agent,
-                        kind: "reminder",
-                        task_id: Some(t.id),
-                        body: "You ended your turn without report_done / report_blocked.",
-                    },
-                )?;
-            } else if t.stall_nudges == MAX_REMINDERS {
-                db::update_task(
-                    &db,
-                    t.id,
-                    &TaskUpdate {
-                        stall_nudges: Some(t.stall_nudges + 1),
-                        ..Default::default()
-                    },
-                )?;
-                let excerpt = prefix(&last, 600);
-                let excerpt = if excerpt.is_empty() {
-                    "(empty)"
-                } else {
-                    &excerpt
-                };
-                db::post_message(&db, &NewMessage {
-                    from: agent, to: LEAD, kind: "worker_stalled", task_id: Some(t.id),
-                    body: &format!("{agent} stopped without reporting task #{}. Its last output: {excerpt}", t.id),
-                })?;
-                notify_lead = true;
-            }
-        }
-        notify_lead
-    };
+    let last = prefix(
+        &data
+            .get("last-assistant-message")
+            .filter(|v| !v.is_null())
+            .map(js_string)
+            .unwrap_or_default(),
+        2000,
+    );
+    let notify_lead = turn_end(&c.db(), agent, Some(&last))?;
     if notify_lead {
         deliver(LEAD).await?;
     }

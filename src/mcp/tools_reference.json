@@ -110,6 +110,10 @@
             },
             "type": "array"
           },
+          "agent": {
+            "description": "Worker agent for this task: codex (default) or claude. Reuses an idle worker of that kind or starts a new one.",
+            "type": "string"
+          },
           "brief": {
             "description": "Full self-contained instructions for the worker",
             "minLength": 20,

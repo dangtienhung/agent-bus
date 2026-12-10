@@ -6,7 +6,7 @@ use crate::core::{
     workers::report_worker_stopped,
 };
 use crate::hooks::{
-    claude::{claude_busy, claude_stop},
+    claude::{claude_busy, claude_stop, claude_worker_busy, claude_worker_stop},
     codex::codex_notify,
 };
 use rusqlite::params;
@@ -19,6 +19,18 @@ pub async fn hook(args: &[String]) -> anyhow::Result<()> {
                 args.last().map(String::as_str).unwrap_or_default(),
             )
             .await
+        }
+        Some("claude-worker-stop" | "claude-worker-busy") => {
+            let agent = opt(args, "--agent", None)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("--agent NAME is required for a Claude worker hook.")
+                })?;
+            if args[0] == "claude-worker-stop" {
+                claude_worker_stop(&agent).await
+            } else {
+                claude_worker_busy(&agent)
+            }
         }
         Some("claude-stop") => claude_stop(),
         Some("claude-busy") => claude_busy(),
