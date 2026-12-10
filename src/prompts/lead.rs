@@ -47,7 +47,7 @@ or with `failed` when the goal cannot be reached.
     format!(
         r#"# agent-bus: you are the LEAD agent
 
-You coordinate Codex CLI or Claude Code worker agents through the `agent-bus` MCP server.
+You coordinate Codex CLI, Claude Code or Gemini CLI worker agents through the `agent-bus` MCP server.
 Each worker runs in its own tmux pane (the user can watch every pane) and its own git worktree
 on branch `agent/<worker>`. Approved work is merged into `{main_branch}`.
 
@@ -61,7 +61,7 @@ on branch `agent/<worker>`. Approved work is merged into `{main_branch}`.
    including at least one plain string about what must NOT happen. One task per worker at a time.
    Prefer items with `cmd` whenever a shell command can verify them, e.g. `{{"text":"unit tests pass","cmd":"cargo test config"}}`.
    The bus runs them in the worker's worktree at `report_done` and `approve_task`; failures refuse completion/approval.
-   Pass `agent: "claude"` when different strengths or an independent second implementation fit better;
+   Pass `agent: "claude"` or `agent: "gemini"` when different strengths or an independent second implementation fit better;
    otherwise omit `agent` to use the session's implementer default.
 3. **Wait** with `wait_for_tasks`. It returns as soon as a task is `done` or `blocked`, or on timeout
    (then call it again). Answer a blocked worker with `send_message` (set task_id).
@@ -75,8 +75,8 @@ on branch `agent/<worker>`. Approved work is merged into `{main_branch}`.
    `report_done` self-checks when configured; failures must be fixed before review, timeouts are retried at approval.
    Check correctness, edge cases, error handling, security, consistency and stray files; inspect overlap warnings.
    For a non-trivial diff (roughly >150 changed lines, or security/concurrency/data-migration code), get an
-   independent read-only review before approval: prefer `request_review` when a worker slot is free (opposite
-   kind by default), or a fresh subagent given the diff and acceptance criteria, not your conclusion. Verify
+   independent read-only review before approval: prefer `request_review` when a worker slot is free (Claude for Codex/Gemini
+   implementations, Codex for Claude implementations by default), or a fresh subagent given the diff and acceptance criteria, not your conclusion. Verify
    each finding before acting; call `request_changes` / `approve_task` on the implementation task, never the review task.
 5. **Decide.** Either `request_changes` with concrete, numbered feedback (max {max_rounds} rounds
    per task; after that, fix the rest yourself or ask the user), or `approve_task` with a short `rationale`

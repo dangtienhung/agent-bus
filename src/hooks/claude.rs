@@ -1,3 +1,4 @@
+use super::worker::{turn_end_transaction, worker_busy_in_db};
 use crate::core::{
     context::ctx,
     db::{mark_delivered, set_agent_status, undelivered, AgentStatus},
@@ -47,19 +48,7 @@ fn worker_stop_in_db(
     agent: &str,
     payload: &str,
 ) -> anyhow::Result<(bool, Option<serde_json::Value>)> {
-    let last = serde_json::from_str::<serde_json::Value>(payload)
-        .ok()
-        .and_then(|data| {
-            data.get("last_assistant_message")
-                .and_then(serde_json::Value::as_str)
-                .map(|last| super::worker::prefix(last, 2000))
-        });
-    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
-    anyhow::ensure!(
-        crate::core::db::get_agent(&tx, agent)?.is_some_and(|a| a.role == "worker"),
-        "No worker named '{agent}'."
-    );
-    let notify = super::worker::turn_end(&tx, agent, last.as_deref())?;
+    let (tx, notify) = turn_end_transaction(db, agent, payload, "last_assistant_message")?;
     let messages = undelivered(&tx, agent)?;
     let result = if messages.is_empty() {
         None
@@ -84,14 +73,6 @@ pub async fn claude_worker_stop(agent: &str) -> anyhow::Result<()> {
         crate::core::delivery::deliver(LEAD).await?;
     }
     Ok(())
-}
-
-fn worker_busy_in_db(db: &crate::core::db::Db, agent: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        crate::core::db::get_agent(db, agent)?.is_some_and(|a| a.role == "worker"),
-        "No worker named '{agent}'."
-    );
-    set_agent_status(db, agent, AgentStatus::Busy)
 }
 
 pub fn claude_worker_busy(agent: &str) -> anyhow::Result<()> {

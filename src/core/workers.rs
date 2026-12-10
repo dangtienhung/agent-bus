@@ -268,7 +268,7 @@ pub fn restart_worker(name: &str, codex_args: Option<&str>) -> anyhow::Result<St
         agent.branch.as_deref().unwrap_or_default(),
         task.map(|t| format!("It will pick up task #{}.", t.id))
             .unwrap_or_else(|| "It has no task.".into()),
-        if codex_args.is_some() && AgentKind::Claude.matches(&agent) {
+        if codex_args.is_some() && !AgentKind::Codex.matches(&agent) {
             " (codex_args applies to codex workers only)"
         } else {
             ""

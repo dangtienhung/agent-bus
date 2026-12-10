@@ -28,6 +28,21 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn check_prints_gemini_keys_without_creating_bus_state() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("agent-bus.toml"),
+            "[agents.gemini]\nbin='custom-gemini'\nargs='-m test'",
+        )
+        .unwrap();
+        assert_eq!(
+            check(root.path()).unwrap(),
+            "gemini_bin = \"custom-gemini\"\ngemini_worker_args = \"-m test\"\n"
+        );
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn check_shows_configured_values_without_creating_bus_state() {
         let root = tempfile::tempdir().unwrap();
         assert_eq!(check(root.path()).unwrap(), "No agent-bus.toml found.\n");

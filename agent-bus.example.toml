@@ -11,8 +11,8 @@ layout = "background"   # background | split
 safe = false            # true enables permission prompts and worker sandboxing
 
 [roles]
-implementer = "codex"    # codex | claude, for normal tasks
-reviewer = "claude"      # codex | claude, for review tasks
+implementer = "codex"    # codex | claude | gemini, for normal tasks
+reviewer = "claude"      # codex | claude | gemini, for review tasks
 
 # Explicit args replace the permission defaults, including in safe mode.
 [agents.codex]
@@ -22,3 +22,7 @@ bin = "codex"
 [agents.claude]
 bin = "claude"
 # args = "--dangerously-skip-permissions"
+
+# [agents.gemini]
+# bin = "gemini"
+# args = "--yolo" # Safe-mode default: --approval-mode auto_edit

@@ -1,6 +1,9 @@
 use crate::commands::args::{flag, int_opt, nonnegative_int_opt, opt};
 use crate::commands::run::RunConfig;
-use crate::core::adapters::{BYPASS_CLAUDE_WORKER_ARGS, SAFE_CLAUDE_WORKER_ARGS};
+use crate::core::adapters::{
+    BYPASS_CLAUDE_WORKER_ARGS, BYPASS_GEMINI_WORKER_ARGS, SAFE_CLAUDE_WORKER_ARGS,
+    SAFE_GEMINI_WORKER_ARGS,
+};
 use crate::core::config::{self, ProjectConfig};
 use crate::core::context::{paths, self_exe, Paths, BUS_DIR_NAME};
 use crate::core::db::{open_db, set_meta, DEFAULT_STARTUP_STALL_SEC, DEFAULT_WORKER_SILENT_SEC};
@@ -30,8 +33,10 @@ struct SessionSettings {
     safe: bool,
     codex_bin: String,
     claude_bin: String,
+    gemini_bin: String,
     codex_args: String,
     claude_worker_args: String,
+    gemini_worker_args: String,
     role_implementer: String,
     role_reviewer: String,
 }
@@ -64,6 +69,7 @@ fn session_settings(
     );
     let codex = file.agents.get("codex");
     let claude = file.agents.get("claude");
+    let gemini = file.agents.get("gemini");
     Ok(SessionSettings {
         layout: layout(
             args,
@@ -113,6 +119,20 @@ fn session_settings(
             claude.and_then(|a| a.bin.clone()),
             "claude".into(),
         ),
+        gemini_bin: config::resolve(
+            None,
+            env("AGENT_BUS_GEMINI_BIN"),
+            gemini.and_then(|a| a.bin.clone()),
+            "gemini".into(),
+        ),
+        gemini_worker_args: gemini.and_then(|a| a.args.clone()).unwrap_or_else(|| {
+            if safe {
+                SAFE_GEMINI_WORKER_ARGS
+            } else {
+                BYPASS_GEMINI_WORKER_ARGS
+            }
+            .into()
+        }),
         codex_args: config::resolve(
             None,
             env("AGENT_BUS_CODEX_ARGS"),
@@ -142,7 +162,7 @@ fn session_settings(
 }
 
 impl SessionSettings {
-    fn meta_pairs(&self) -> [(&'static str, String); 12] {
+    fn meta_pairs(&self) -> [(&'static str, String); 14] {
         [
             ("layout", self.layout.clone()),
             ("max_workers", self.max_workers.to_string()),
@@ -155,6 +175,8 @@ impl SessionSettings {
             ),
             ("codex_bin", self.codex_bin.clone()),
             ("claude_bin", self.claude_bin.clone()),
+            ("gemini_bin", self.gemini_bin.clone()),
+            ("gemini_worker_args", self.gemini_worker_args.clone()),
             ("codex_args", self.codex_args.clone()),
             ("claude_worker_args", self.claude_worker_args.clone()),
             ("role_implementer", self.role_implementer.clone()),
@@ -164,9 +186,15 @@ impl SessionSettings {
 }
 
 fn bypasses_permissions(args: &str) -> bool {
-    [BYPASS_CODEX_ARGS, BYPASS_CLAUDE_ARGS]
-        .iter()
-        .any(|flag| args.contains(flag))
+    [
+        BYPASS_CODEX_ARGS,
+        BYPASS_CLAUDE_ARGS,
+        BYPASS_GEMINI_WORKER_ARGS,
+        "--approval-mode yolo",
+        "--approval-mode=yolo",
+    ]
+    .iter()
+    .any(|flag| args.contains(flag))
 }
 
 pub fn attach(tmux_bin: &str, socket: Option<&str>, session: &str) {
@@ -501,6 +529,10 @@ pub(super) fn start_session(args: &[String], run: Option<RunConfig>) -> anyhow::
                 "claude_worker_args (agents.claude.args)",
                 &settings.claude_worker_args,
             ),
+            (
+                "gemini_worker_args (agents.gemini.args)",
+                &settings.gemini_worker_args,
+            ),
         ] {
             if bypasses_permissions(args) {
                 eprintln!(
@@ -735,6 +767,32 @@ mod tests {
     }
 
     #[test]
+    fn gemini_settings_resolve_binary_args_roles_and_permissions() {
+        let file: ProjectConfig = toml::from_str(
+            "[agents.gemini]\nbin='missing-gemini'\nargs='-m test'\n[roles]\nimplementer='gemini'\nreviewer='gemini'"
+        ).unwrap();
+        let settings = session_settings(&[], &|_| None, Some(&file)).unwrap();
+        assert_eq!(settings.gemini_bin, "missing-gemini");
+        assert_eq!(settings.gemini_worker_args, "-m test");
+        assert_eq!(settings.role_implementer, "gemini");
+        assert_eq!(settings.role_reviewer, "gemini");
+        let env = |key: &str| (key == "AGENT_BUS_GEMINI_BIN").then(|| "env-gemini".into());
+        assert_eq!(
+            session_settings(&[], &env, Some(&file)).unwrap().gemini_bin,
+            "env-gemini"
+        );
+        let safe = session_settings(&["--safe".into()], &|_| None, None).unwrap();
+        assert_eq!(safe.gemini_worker_args, SAFE_GEMINI_WORKER_ARGS);
+        assert!(safe.meta_pairs().contains(&("gemini_bin", "gemini".into())));
+        assert!(safe
+            .meta_pairs()
+            .contains(&("gemini_worker_args", SAFE_GEMINI_WORKER_ARGS.into())));
+        for args in ["--yolo", "--approval-mode yolo", "--approval-mode=yolo"] {
+            assert!(bypasses_permissions(args));
+        }
+    }
+
+    #[test]
     fn session_settings_prefer_cli_then_env_then_file_then_defaults() {
         let mut expected = SessionSettings {
             layout: "background".into(),
@@ -745,6 +803,8 @@ mod tests {
             safe: false,
             codex_bin: "codex".into(),
             claude_bin: "claude".into(),
+            gemini_bin: "gemini".into(),
+            gemini_worker_args: BYPASS_GEMINI_WORKER_ARGS.into(),
             codex_args: BYPASS_CODEX_ARGS.into(),
             claude_worker_args: BYPASS_CLAUDE_ARGS.into(),
             role_implementer: "codex".into(),
@@ -778,6 +838,7 @@ reviewer = "codex"
         expected.check_cmd = "file-check".into();
         expected.task_budget_min = 7;
         expected.safe = true;
+        expected.gemini_worker_args = SAFE_GEMINI_WORKER_ARGS.into();
         expected.codex_bin = "file-codex".into();
         expected.claude_bin = "file-claude".into();
         expected.codex_args = "--file-codex".into();
@@ -811,6 +872,7 @@ reviewer = "codex"
         expected.check_cmd = "env-check".into();
         expected.task_budget_min = 10;
         expected.safe = false;
+        expected.gemini_worker_args = BYPASS_GEMINI_WORKER_ARGS.into();
         expected.codex_bin = "env-codex".into();
         expected.claude_bin = "env-claude".into();
         expected.codex_args = "".into();
@@ -835,6 +897,7 @@ reviewer = "codex"
         expected.check_cmd = "cli-check".into();
         expected.task_budget_min = 0;
         expected.safe = true;
+        expected.gemini_worker_args = SAFE_GEMINI_WORKER_ARGS.into();
         assert_eq!(
             session_settings(&args, &env, Some(&file)).unwrap(),
             expected
@@ -894,7 +957,7 @@ reviewer = "codex"
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(dir.path()).unwrap();
         let file: ProjectConfig = toml::from_str(
-            "[roles]\nimplementer='claude'\nreviewer='codex'\n[agents.claude]\nargs=''\n",
+            "[roles]\nimplementer='claude'\nreviewer='codex'\n[agents.claude]\nargs=''\n[agents.gemini]\nbin='custom-gemini'\nargs=''\n",
         )
         .unwrap();
         for (key, value) in session_settings(&[], &|_| None, Some(&file))
@@ -914,6 +977,8 @@ reviewer = "codex"
             ("role_implementer", "codex"),
             ("role_reviewer", ""),
             ("claude_worker_args", BYPASS_CLAUDE_ARGS),
+            ("gemini_worker_args", BYPASS_GEMINI_WORKER_ARGS),
+            ("gemini_bin", "gemini"),
         ] {
             assert_eq!(get_meta(&db, key).unwrap().as_deref(), Some(value));
         }

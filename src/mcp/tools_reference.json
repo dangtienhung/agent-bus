@@ -111,7 +111,7 @@
             "type": "array"
           },
           "agent": {
-            "description": "Worker agent for this task: codex or claude. Defaults to the session's implementer role (codex unless agent-bus.toml sets roles.implementer). Reuses an idle worker of that kind or starts a new one.",
+            "description": "Worker agent for this task: codex, claude or gemini. Defaults to the session's implementer role (codex unless agent-bus.toml sets roles.implementer). Reuses an idle worker of that kind or starts a new one.",
             "type": "string"
           },
           "brief": {
@@ -269,7 +269,7 @@
       "name": "request_changes"
     },
     {
-      "description": "Ask another worker to review a done implementation task's exact snapshot without editing it. Defaults to roles.reviewer, then the opposite agent kind. The lead still decides whether to approve or request changes.",
+      "description": "Ask another worker to review a done implementation task's exact snapshot without editing it. Defaults to roles.reviewer, then Claude for Codex/Gemini implementations or Codex for Claude implementations. The lead still decides whether to approve or request changes.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {

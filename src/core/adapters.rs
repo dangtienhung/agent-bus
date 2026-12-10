@@ -10,11 +10,14 @@ use std::{fs, path::Path};
 
 pub const SAFE_CLAUDE_WORKER_ARGS: &str = "--permission-mode acceptEdits";
 pub const BYPASS_CLAUDE_WORKER_ARGS: &str = "--dangerously-skip-permissions";
+pub const SAFE_GEMINI_WORKER_ARGS: &str = "--approval-mode auto_edit";
+pub const BYPASS_GEMINI_WORKER_ARGS: &str = "--yolo";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentKind {
     Codex,
     Claude,
+    Gemini,
 }
 
 impl AgentKind {
@@ -22,7 +25,8 @@ impl AgentKind {
         match value {
             "codex" => Ok(Self::Codex),
             "claude" => Ok(Self::Claude),
-            _ => anyhow::bail!("Unknown worker agent '{value}': expected codex or claude."),
+            "gemini" => Ok(Self::Gemini),
+            _ => anyhow::bail!("Unknown worker agent '{value}': expected codex, claude or gemini."),
         }
     }
 
@@ -30,6 +34,7 @@ impl AgentKind {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::Gemini => "gemini",
         }
     }
 
@@ -146,6 +151,60 @@ pub fn launch_files(
             path_env,
             db::get_meta(db, "codex_trust")?.as_deref().unwrap_or("1") == "1",
         ),
+        AgentKind::Gemini => {
+            for path in [
+                dir.to_string_lossy(),
+                cli.into(),
+                worktree(agent)?.to_string_lossy(),
+            ] {
+                anyhow::ensure!(
+                    !path.contains('$'),
+                    "Gemini workers cannot run from a path containing '$': {path}"
+                );
+            }
+
+            let run = paths(dir).run;
+            fs::create_dir_all(&run)?;
+            let settings = run.join(format!("{}-settings.json", agent.name));
+            let hook = |kind| {
+                serde_json::json!([{"hooks": [{"type": "command", "command": format!(
+                    "AGENT_BUS_DIR={} {} hook {kind} --agent {}",
+                    shq(&dir.to_string_lossy()), shq(cli), shq(&agent.name))}]}])
+            };
+            let config = serde_json::json!({
+                "mcpServers": {"agent-bus": {
+                    "command": cli, "args": ["mcp"], "trust": true,
+                    "env": {"AGENT_NAME": agent.name, "AGENT_BUS_DIR": dir}
+                }},
+                "hooksConfig": {"enabled": true},
+                "hooks": {
+                    "BeforeAgent": hook("gemini-worker-busy"),
+                    "AfterAgent": hook("gemini-worker-stop")
+                },
+                "security": {"folderTrust": {"enabled": false}}
+            });
+            fs::write(&settings, serde_json::to_vec_pretty(&config)?)?;
+            let bin = db::get_meta(db, "gemini_bin")?.unwrap_or_else(|| "gemini".into());
+            let safe = db::get_meta(db, "permission_mode")?.as_deref() == Some("safe");
+            let args = db::get_meta(db, "gemini_worker_args")?.unwrap_or_else(|| {
+                if safe {
+                    SAFE_GEMINI_WORKER_ARGS
+                } else {
+                    BYPASS_GEMINI_WORKER_ARGS
+                }
+                .into()
+            });
+            // Gemini has no append-system-prompt flag; keep rules in the initial prompt.
+            let prompt = format!("{WORKER_RULES}\n\n{}", worker_start_prompt(&agent.name));
+            let command = format!(
+                "export GEMINI_CLI_SYSTEM_SETTINGS_PATH={}\n{} {} -i {}",
+                shq(&settings.to_string_lossy()),
+                shq(&bin),
+                args,
+                shq(&prompt)
+            );
+            worker_shell(agent, dir, cli, &command)
+        }
         AgentKind::Claude => {
             let run = paths(dir).run;
             fs::create_dir_all(&run)?;
@@ -363,9 +422,182 @@ mod tests {
         assert!(generate().contains("'/new/claude' --model sonnet --mcp-config"));
         db::set_meta(&db, "claude_worker_args", "").unwrap();
         assert!(!generate().contains("--model sonnet"));
-        assert!(AgentKind::parse("gemini")
+        assert!(AgentKind::parse("unknown")
             .unwrap_err()
             .to_string()
-            .contains("expected codex or claude"));
+            .contains("expected codex, claude or gemini"));
+    }
+
+    #[test]
+    fn gemini_launch_quotes_arguments_writes_worker_configs_and_keeps_the_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = dir.path().join("it's a bus");
+        let db = db::open_db(&bus).unwrap();
+        let wt = dir.path().join("it's a worktree");
+        fs::create_dir(&wt).unwrap();
+        let p = paths(&bus);
+        fs::write(&p.mcp_config, "lead MCP sentinel").unwrap();
+        fs::write(&p.claude_settings, "lead settings sentinel").unwrap();
+        let bin = dir.path().join("fake gemini");
+        let cli = dir.path().join("fake agent-bus");
+        let shell = dir.path().join("fake shell");
+        fs::write(&bin, "#!/bin/bash\nprintf '%s\\0' \"$PWD\" \"$AGENT_BUS_DIR\" \"$GEMINI_CLI_SYSTEM_SETTINGS_PATH\" \"$@\" > \"$GEMINI_CAPTURE\"\nexit 7\n").unwrap();
+        fs::write(
+            &cli,
+            "#!/bin/bash\nprintf '%s\\0' \"$AGENT_BUS_DIR\" \"$@\" > \"$GEMINI_HOOK_CAPTURE\"\n",
+        )
+        .unwrap();
+        fs::write(&shell, "#!/bin/bash\nexit 0\n").unwrap();
+        for file in [&bin, &cli, &shell] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        db.execute("INSERT INTO agents(name, role, kind, worktree) VALUES('gemini-1', 'worker', 'gemini', ?)", [wt.to_str().unwrap()]).unwrap();
+        let agent = db::get_agent(&db, "gemini-1").unwrap().unwrap();
+        db::set_meta(&db, "gemini_bin", bin.to_str().unwrap()).unwrap();
+        db::set_meta(&db, "gemini_worker_args", "--model 'two words'").unwrap();
+        let script = launch_files(&db, &agent, &bus, cli.to_str().unwrap(), "/bin").unwrap();
+        let capture = dir.path().join("argv");
+        let hook_capture = dir.path().join("hook");
+        let env = vec![
+            (
+                "GEMINI_CAPTURE".into(),
+                capture.to_string_lossy().into_owned(),
+            ),
+            (
+                "GEMINI_HOOK_CAPTURE".into(),
+                hook_capture.to_string_lossy().into_owned(),
+            ),
+            ("SHELL".into(), shell.to_string_lossy().into_owned()),
+        ];
+        let result = run(
+            "bash",
+            &[],
+            &RunOptions {
+                input: Some(&script),
+                env: env.clone(),
+                ..Default::default()
+            },
+        );
+        assert!(result.ok, "{}", result.stderr);
+        assert_eq!(
+            result.stdout,
+            "\n[agent-bus] gemini-1 exited (exit 7). The pane is kept so you can read its log.\n"
+        );
+        let argv = fs::read_to_string(&capture).unwrap();
+        let argv: Vec<_> = argv.split_terminator('\0').collect();
+        let settings = p.run.join("gemini-1-settings.json");
+        assert_eq!(
+            argv,
+            vec![
+                wt.to_str().unwrap(),
+                bus.to_str().unwrap(),
+                settings.to_str().unwrap(),
+                "--model",
+                "two words",
+                "-i",
+                &format!("{WORKER_RULES}\n\n{}", worker_start_prompt("gemini-1"))
+            ]
+        );
+        assert_eq!(
+            fs::read(&hook_capture).unwrap(),
+            format!("{}\0mark-stopped\0gemini-1\0", bus.display()).as_bytes()
+        );
+        let settings: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
+        assert_eq!(
+            settings["mcpServers"],
+            json!({"agent-bus": {
+                "command": cli, "args": ["mcp"], "trust": true,
+                "env": {"AGENT_NAME": "gemini-1", "AGENT_BUS_DIR": bus}
+            }})
+        );
+        assert_eq!(settings["hooksConfig"], json!({"enabled": true}));
+        assert_eq!(
+            settings["security"],
+            json!({"folderTrust": {"enabled": false}})
+        );
+        assert_eq!(fs::read_dir(&wt).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&p.run).unwrap().count(), 1);
+        for (event, kind) in [
+            ("AfterAgent", "gemini-worker-stop"),
+            ("BeforeAgent", "gemini-worker-busy"),
+        ] {
+            let hooks = &settings["hooks"][event][0]["hooks"];
+            assert_eq!(hooks[0]["type"], "command");
+            let result = run(
+                "bash",
+                &["-c", hooks[0]["command"].as_str().unwrap()],
+                &RunOptions {
+                    env: env.clone(),
+                    ..Default::default()
+                },
+            );
+            assert!(result.ok, "{}", result.stderr);
+            assert_eq!(
+                fs::read(&hook_capture).unwrap(),
+                format!("{}\0hook\0{kind}\0--agent\0gemini-1\0", bus.display()).as_bytes()
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(p.mcp_config).unwrap(),
+            "lead MCP sentinel"
+        );
+        assert_eq!(
+            fs::read_to_string(p.claude_settings).unwrap(),
+            "lead settings sentinel"
+        );
+        remove_launch_files(&bus, "gemini-1").unwrap();
+        assert_eq!(fs::read_dir(&p.run).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&wt).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn gemini_launch_rejects_dollars_in_settings_paths_before_writing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_db(dir.path()).unwrap();
+        for (bus, cli, wt, rejected) in [
+            (dir.path().join("$BUS"), "/bin/agent-bus", "/repo", "$BUS"),
+            (dir.path().to_owned(), "/bin/${CLI}", "/repo", "/bin/${CLI}"),
+            (
+                dir.path().to_owned(),
+                "/bin/agent-bus",
+                "/repo/$WORKTREE",
+                "/repo/$WORKTREE",
+            ),
+        ] {
+            db.execute("INSERT OR REPLACE INTO agents(name, role, kind, worktree) VALUES('gemini-1', 'worker', 'gemini', ?)", [wt]).unwrap();
+            let agent = db::get_agent(&db, "gemini-1").unwrap().unwrap();
+            let error = launch_files(&db, &agent, &bus, cli, "/bin")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with("Gemini workers cannot run from a path containing '$': "),
+                "{error}"
+            );
+            assert!(error.ends_with(rejected), "{error}");
+            assert!(!paths(&bus).run.exists());
+        }
+    }
+
+    #[test]
+    fn gemini_launch_defaults_permissions_and_reloads_current_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_db(dir.path()).unwrap();
+        db.execute("INSERT INTO agents(name, role, kind, worktree) VALUES('gemini-1', 'worker', 'gemini', '/repo')", []).unwrap();
+        let agent = db::get_agent(&db, "gemini-1").unwrap().unwrap();
+        let generate = || launch_files(&db, &agent, dir.path(), "/bin/agent-bus", "/bin").unwrap();
+        assert!(generate().contains("'gemini' --yolo -i"));
+        db::set_meta(&db, "permission_mode", "safe").unwrap();
+        let script = generate();
+        assert!(script.contains("--approval-mode auto_edit"));
+        assert!(!script.contains("--yolo"));
+        db::set_meta(&db, "gemini_worker_args", "--model sonnet").unwrap();
+        db::set_meta(&db, "gemini_bin", "/new/gemini").unwrap();
+        assert!(generate().contains("'/new/gemini' --model sonnet -i"));
+        db::set_meta(&db, "gemini_worker_args", "").unwrap();
+        assert!(!generate().contains("--model sonnet"));
+        assert!(AgentKind::parse("unknown")
+            .unwrap_err()
+            .to_string()
+            .contains("expected codex, claude or gemini"));
     }
 }

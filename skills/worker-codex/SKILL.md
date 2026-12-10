@@ -10,7 +10,7 @@ The user's request: $ARGUMENTS
 (If that is empty, the request is the user's latest message.)
 
 In this mode **you do not edit code files**. You read, search, run commands and investigate; every change to the
-project's files goes to a Codex CLI or Claude Code worker with `delegate_task`, and you review and merge what comes back.
+project's files goes to a Codex CLI, Claude Code or Gemini CLI worker with `delegate_task`, and you review and merge what comes back.
 
 ## 0. Check that agent-bus is running
 
@@ -61,7 +61,7 @@ Keep titles short. Never put secrets (tokens, passwords, .env values) in a brief
 ## 4. Delegate and wait
 
 - Call `delegate_task` once per task, then `wait_for_tasks` (call it again after a timeout).
-- Pass `agent: "claude"` when different strengths or an independent second implementation fit better;
+- Pass `agent: "claude"` or `agent: "gemini"` when different strengths or an independent second implementation fit better;
   otherwise omit `agent` to use the session's implementer default.
 - A worker that asks a question (`blocked`): answer with `send_message` and its `task_id`.
 - The user adds something while a task runs: `amend_task` (the worker gets it mid-turn). Task already done:
@@ -78,7 +78,7 @@ Keep titles short. Never put secrets (tokens, passwords, .env values) in a brief
   timeouts do not block review, and the check runs again at approval.
 - Check correctness, edge cases, error handling, security, consistency, tests and stray files; inspect overlap warnings.
 - For a non-trivial diff (roughly >150 changed lines, or security/concurrency/data-migration code), get an independent
-  read-only review before approval: prefer `request_review` when a worker slot is free (opposite kind by default),
+  read-only review before approval: prefer `request_review` when a worker slot is free (Claude for Codex/Gemini implementations, Codex for Claude implementations by default),
   or a fresh subagent given the diff and acceptance criteria, not your conclusion. Verify every finding before
   acting; call `request_changes` / `approve_task` on the implementation task, never the review task.
 - Problems: `request_changes` with concrete, numbered feedback. Never fix the worker's files yourself.

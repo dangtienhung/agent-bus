@@ -17,11 +17,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 fn help() -> String {
     format!(
-        r#"agent-bus {version}: a Claude Code lead delegates to Codex CLI workers in tmux, then reviews and merges their work.
+        r#"agent-bus {version}: a Claude Code lead delegates to Codex CLI, Claude Code or Gemini CLI workers in tmux, then reviews and merges their work.
 
 Usage (run inside your project's git repository):
   agent-bus up [--max-workers 3] [--max-rounds 3] [--session NAME] [--no-attach] [--safe] [--check CMD] [--layout background|split] [--task-budget-min N]
-        Open the tmux session: Claude in `lead`, Codex in a background `workers` window (default).
+        Open the tmux session: Claude in `lead`, workers in a background `workers` window (default).
         --layout split: put workers beside the lead. F2 toggles lead/workers when available.
         Agents run without permission prompts or sandbox unless --safe is given.
         --check CMD: shell command run in the worker's worktree before a task is merged (e.g. "npm test");
@@ -50,6 +50,7 @@ Environment (read by `up` and `run`):
   AGENT_BUS_CODEX_BIN       default: codex
   AGENT_BUS_CODEX_ARGS      default: "{BYPASS_CODEX_ARGS}" ("{SAFE_CODEX_ARGS}" with --safe)
   AGENT_BUS_CLAUDE_BIN      default: claude
+  AGENT_BUS_GEMINI_BIN      default: gemini
   AGENT_BUS_CLAUDE_ARGS     extra Claude flags, e.g. "--model opus" ({BYPASS_CLAUDE_ARGS} is added unless --safe)
   AGENT_BUS_CODEX_TRUST=0   do not mark worker worktrees as trusted in Codex
   AGENT_BUS_CODEX_STEER=0   hold task updates for a busy worker until its turn ends (default: typed at once)
@@ -61,7 +62,7 @@ Environment (read by `up` and `run`):
   AGENT_BUS_RUN_BUDGET_MIN   default: {DEFAULT_RUN_BUDGET_MIN}, run budget in minutes; same as --run-budget-min; 0 disables
   AGENT_BUS_CHECK_TIMEOUT_SEC  default: {DEFAULT_CHECK_TIMEOUT_SEC}, the check command is killed after this
 
-Internal commands: mcp, hook <codex-notify|claude-stop|claude-busy|claude-worker-stop|claude-worker-busy>, register-lead, mark-stopped <name>"#,
+Internal commands: mcp, hook <codex-notify|claude-stop|claude-busy|claude-worker-stop|claude-worker-busy|gemini-worker-stop|gemini-worker-busy>, register-lead, mark-stopped <name>"#,
         version = env!("CARGO_PKG_VERSION")
     )
 }
@@ -202,6 +203,8 @@ mod tests {
             "codex-notify",
             "claude-stop",
             "claude-busy",
+            "gemini-worker-stop",
+            "gemini-worker-busy",
             "register-lead",
             "mark-stopped",
             "--version",
@@ -210,6 +213,7 @@ mod tests {
             "AGENT_BUS_CODEX_BIN",
             "AGENT_BUS_CODEX_ARGS",
             "AGENT_BUS_CLAUDE_BIN",
+            "AGENT_BUS_GEMINI_BIN",
             "AGENT_BUS_CLAUDE_ARGS",
             "AGENT_BUS_CODEX_TRUST",
             "AGENT_BUS_CODEX_STEER",
