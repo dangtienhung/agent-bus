@@ -244,6 +244,20 @@ The lead sees the addition within about two minutes, when its current `wait_for_
 
 Agents share structured tasks, feedback and messages through the MCP server backed by SQLite. One-line `[agent-bus] ...` notices typed into idle panes wake them up; task updates can also reach busy workers. `wait_for_tasks` warns the lead once when a task exceeds `--task-budget-min`; the lead inspects it with `peek_worker`, then narrows it with `amend_task` or cancels it with `cancel_task`. See [docs/architecture.md](docs/architecture.md) for details.
 
+### Independent reviews
+
+For a non-trivial diff, the lead can call `request_review` on a `done` implementation task. `task_id` is required; optional `focus` supplies review guidance, `agent` selects `codex` or `claude`, and `worker` names an existing reviewer. Kind selection is `agent` > the named worker's kind > `roles.reviewer` in `agent-bus.toml` > the opposite kind of the implementer. When both `agent` and `worker` are supplied, they must agree. The implementer is never its own reviewer; only one review per implementation task may be open, and reviewers share the worker limit.
+
+```json
+{"task_id": 12, "focus": "Check cancellation and concurrent updates."}
+```
+
+The reviewer gets a separate worktree detached at an exact snapshot commit, whose parent is the task's base commit. The implementer's files and index stay untouched. Reviewers inspect `git diff HEAD^` and run checks without changing files. At `report_review`, the bus compares the worktree with the snapshot: edits to tracked or untracked files cause refusal and are discarded; ignored build output is kept.
+
+`report_review` takes `verdict` (`approve` or `request_changes`), `summary`, `findings` and `verification`. Each finding has `severity` (`blocking`, `should_fix` or `nit`) and `issue`, with optional `file`, `line` and `scenario`. It reports the worker's current review task, which ends as `reviewed`; the result is logged to `.agent-bus/logs/reviews.jsonl` and the reviewer returns to its branch at the main repo's HEAD.
+
+`wait_for_tasks` returns on completion. `get_task_diff` on the implementation task shows the latest open review and latest completed findings, flags an older snapshot, and ignores cancelled reviews. The lead verifies each finding and makes the final decision with `request_changes` or `approve_task` on the implementation task. Review tasks reject those tools, `amend_task` and `report_done`; answer a blocked reviewer with `send_message` and its `task_id`, or use `cancel_task`. Cancellation and `stop_worker` also restore the reviewer's worktree.
+
 ## Performance
 
 The Rust binary reduces startup time and memory use compared with the last Node.js/TypeScript build.
@@ -326,7 +340,7 @@ The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in
 | `agents.claude.bin` | — | `AGENT_BUS_CLAUDE_BIN` | `claude`, for the lead and Claude workers |
 | `agents.claude.args` | — | — | `--dangerously-skip-permissions`, or `--permission-mode acceptEdits` in safe mode; workers only |
 | `roles.implementer` | — | — | `codex`; sets `delegate_task`'s default worker kind when `agent` and `worker` are omitted |
-| `roles.reviewer` | — | — | Unset; saved as `role_reviewer` but not used yet |
+| `roles.reviewer` | — | — | Unset; default kind for `request_review` when `agent` and `worker` are omitted; falls back to the opposite kind |
 
 `--safe` always enables safe mode. Otherwise, a set `AGENT_BUS_SAFE_MODE` enables it only when its value is `1`; `0` or an empty value overrides `safe = true` in the file. Explicit Codex or Claude worker arguments replace their defaults, including permission flags. The example file leaves argument overrides commented out; safe mode warns on stderr if resolved worker arguments still contain bypass flags. `agents.claude.args` does not affect the lead's extra `AGENT_BUS_CLAUDE_ARGS`.
 
@@ -338,9 +352,9 @@ Each new session writes resolved values, including defaults for removed role and
 
 | Lead (Claude) | Worker (Codex or Claude) | Both |
 |---|---|---|
-| `delegate_task`, `wait_for_tasks`, `get_task_diff`, `request_changes`, `approve_task`, `amend_task`, `cancel_task`, `peek_worker`, `restart_worker`, `stop_worker`, `finish_run` | `get_task`, `report_done`, `report_blocked` | `send_message`, `read_inbox`, `list_status` |
+| `delegate_task`, `wait_for_tasks`, `get_task_diff`, `request_review`, `request_changes`, `approve_task`, `amend_task`, `cancel_task`, `peek_worker`, `restart_worker`, `stop_worker`, `finish_run` | `get_task`, `report_done`, `report_review`, `report_blocked` | `send_message`, `read_inbox`, `list_status` |
 
-`delegate_task` accepts `agent: "codex"` or `agent: "claude"`. If `worker` names an existing worker and `agent` is omitted, that worker's kind is used; if both are provided, they must match. When neither is supplied, `roles.implementer` sets the default worker kind (Codex when unset). `roles.reviewer` is saved but not used yet. Both kinds share the worker limit: if idle workers of another kind occupy all slots, the response includes `worker slots are used`; stop one with `stop_worker` or delegate to its kind.
+`delegate_task` accepts `agent: "codex"` or `agent: "claude"`. If `worker` names an existing worker and `agent` is omitted, that worker's kind is used; if both are provided, they must match. When neither is supplied, `roles.implementer` sets the default worker kind (Codex when unset). `roles.reviewer` sets the default kind for `request_review` when `agent` and `worker` are omitted. Both kinds share the worker limit: if idle workers of another kind occupy all slots, the response includes `worker slots are used`; stop one with `stop_worker` or delegate to its kind.
 
 An `acceptance` list can mix plain text and commands:
 
