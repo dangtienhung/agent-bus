@@ -1,8 +1,8 @@
 # Harness roadmap
 
 agent-bus today is an orchestration harness that a person drives: a Claude Code lead in an interactive
-session delegates to Codex workers, reviews their diffs and merges them. The goal of this roadmap is a
-harness that owns the whole loop: it takes a goal, plans it into tasks with checkable acceptance criteria,
+session delegates to Codex or Claude workers, reviews their diffs and merges them. The goal of this
+roadmap is a harness that owns the whole loop: it takes a goal, plans tasks with checkable acceptance criteria,
 runs workers in parallel, makes them prove their work, reviews independently, merges behind a gate, and
 calls a person only when a decision is needed or a budget runs out.
 
@@ -46,11 +46,25 @@ A run is one goal pursued until it is done, fails, or needs a person. Nobody has
 
 ## Phase 2: roles and agent adapters
 
-- `agent-bus.toml` declares roles (`planner`, `implementer`, `reviewer`, `tester`) and which agent CLI
-  fills each one (Codex, Claude, Gemini, ...). `core/workers.rs` becomes an adapter interface instead of
-  being Codex-specific.
-- The reviewer is a real read-only worker, so the lead no longer grades work alone.
-- Acceptance criteria may carry a command (`{ text, cmd }`) that the bus runs itself.
+Implemented in Unreleased:
+
+- `core/adapters.rs` supports Codex and Claude Code workers. `delegate_task` accepts `agent`
+  (`codex` by default, or `claude`), with per-kind names `codex-N` / `claude-N` and a shared worker
+  limit. `restart_worker` keeps the kind. Claude launches use `claude_bin` and `claude_worker_args`;
+  busy Claude workers are never steered and receive queued notices through their Stop hook.
+- Acceptance criteria can mix strings and `{text, cmd}` objects. Commands run in the worker's
+  worktree at reporting and approval; `skip_check` at approval skips them along with the project check.
+- `agent-bus.toml` has a loader and validation only, exposed by `agent-bus config check`. It validates
+  session settings, `implementer` / `reviewer` role declarations and Codex/Claude agent entries.
+  Neither `up` nor `run` reads the file yet.
+
+Remaining:
+
+- Wire `agent-bus.toml` into `up` / `run`, keeping CLI > environment > file > default precedence.
+- Use role assignments to choose agents for planning, implementation, review and testing. Parsed
+  role declarations currently have no effect on task delegation.
+- Launch a real read-only reviewer worker, so the lead no longer grades work alone.
+- Add more agent kinds, such as Gemini.
 
 ## Phase 3: measurement
 

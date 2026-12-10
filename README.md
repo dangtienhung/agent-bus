@@ -3,9 +3,9 @@
 [![CI](https://github.com/dangtienhung/agent-bus/actions/workflows/ci.yml/badge.svg)](https://github.com/dangtienhung/agent-bus/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Claude Code leads. Codex CLI workers write the code.** Watch every agent's terminal live.
+**Claude Code leads. Codex CLI or Claude Code workers write the code.** Watch every agent's terminal live.
 
-agent-bus is a Rust CLI distributed as a single binary that runs a coding team in tmux. You type a request; Claude plans the work, delegates to Codex workers in separate git worktrees, reviews every diff, requests fixes and merges approved changes into your local branch.
+agent-bus is a Rust CLI distributed as a single binary that runs a coding team in tmux. You type a request; Claude plans the work, delegates to workers in separate git worktrees, reviews every diff, requests fixes and merges approved changes into your local branch. Workers use Codex by default; the lead can select Claude Code per task.
 
 > **Status: early MVP.** The full flow is covered by an end-to-end test with real tmux, git and MCP, but with fake agents. See [Limitations](#limitations).
 
@@ -84,7 +84,7 @@ In a Claude session without agent-bus, the skill only tells you to run `agent-bu
 |---|---|---|
 | tmux | Live terminal panes for the lead and workers | `brew install tmux` / `apt install tmux` |
 | git ≥ 2.38 | Isolated worktrees, conflict checks and merges | `brew install git` / `apt install git` |
-| Claude Code | Lead agent for planning, delegation and review | [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code), signed in |
+| Claude Code | Lead agent for planning, delegation and review; optional coding workers | [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code), signed in |
 | Codex CLI | Coding workers | [Install Codex](https://github.com/openai/codex#installation), then `codex login`; tested with Codex 0.174 |
 
 Runs on **macOS and Linux**. On Windows, use **WSL**.
@@ -95,11 +95,11 @@ Splitting work across coding agents also creates coordination work: assigning ta
 
 - **Watch live.** Every agent runs in its own tmux pane.
 - **Every diff reviewed.** Claude reads the changes and runs tests before approving or requesting fixes.
-- **Isolated worktrees.** Each worker gets its own checkout and `agent/codex-N` branch.
+- **Isolated worktrees.** Each worker gets its own checkout and `agent/codex-N` or `agent/claude-N` branch.
 - **Change your mind mid-task.** Tell the lead; `amend_task` delivers the update to the running worker.
 - **Local merges by default.** Approved work is merged locally. Unattended runs with `--pr` push a run branch and open a pull request.
 
-Claude handles planning and review; Codex writes the code.
+Claude handles planning and review; Codex or Claude workers write the code.
 
 ## Quick Start
 
@@ -167,6 +167,7 @@ Run these from your project's git repository:
 | `agent-bus status --reviews [N]` | Show the last N review decisions from `.agent-bus/logs/reviews.jsonl` |
 | `agent-bus status --line` | Print compact worker states and task numbers for the tmux status bar |
 | `agent-bus view [lead\|workers]` | Select and attach to a window; defaults to `workers` |
+| `agent-bus config check` | Validate the repository-root `agent-bus.toml` and print its configured values; no session or database changes |
 | `agent-bus down` | Close the tmux session and keep worktrees |
 | `agent-bus down --remove-worktrees` | Close the session and remove worker worktrees and merged branches |
 | `agent-bus --version` | Print the version |
@@ -181,7 +182,7 @@ Run these from your project's git repository:
 | `--session NAME` | `agents-<repo>` | tmux session name; characters outside letters, digits, `_` and `-` in the repo name become `_` |
 | `--no-attach` | Off | Start the session without attaching to it |
 | `--layout background\|split` | `AGENT_BUS_LAYOUT`, or `background` | Keep workers in a background window, or put their panes on the right of the lead |
-| `--safe` | Off, unless `AGENT_BUS_SAFE_MODE=1` | Keep Claude's permission prompts and the Codex sandbox; see [Permissions](#permissions) |
+| `--safe` | Off, unless `AGENT_BUS_SAFE_MODE=1` | Keep the Claude lead's permission prompts and use safer worker modes; see [Permissions](#permissions) |
 | `--check CMD` | `AGENT_BUS_CHECK_CMD`, or none | Self-check before `report_done` and required check before merging |
 
 The `--check` command runs with `bash -c` in the worker's worktree, before `report_done` and again at `approve_task`. A worktree is a fresh checkout: it has no `node_modules`, build output or other ignored files. Install what the check needs in the command itself, for example `--check "npm ci && npm test"`. A failing self-check refuses `report_done`, so the worker fixes it before review. Its timeout is the smaller of `AGENT_BUS_CHECK_TIMEOUT_SEC` and 270 seconds; a timeout allows reporting, and approval runs the check again. When the approval check fails, `approve_task` commits nothing and gives the lead the end of the output (about 4,000 characters), which it sends back to the worker.
@@ -213,7 +214,7 @@ Keep Claude's permission prompts and sandbox Codex workers:
 agent-bus up --safe
 ```
 
-Workers have no network in this mode. See [Permissions](#permissions).
+Codex workers have no network in this mode. See [Permissions](#permissions) for Claude worker permissions.
 
 Add to a request while a worker is busy by typing into the lead pane:
 
@@ -234,11 +235,11 @@ The lead sees the addition within about two minutes, when its current `wait_for_
                     (.agent-bus/bus.db, SQLite)
 ```
 
-1. **Request.** You type into the lead pane. Claude reads the code, splits the work into independent tasks and calls `delegate_task` with an optional `acceptance` list. The lead prompt asks for 3–6 checkable items, including one thing that must NOT happen; workers see them numbered after the brief.
-2. **Delegate.** When no worker is free, agent-bus opens a new pane in the background `workers` window, running `codex` in `.agent-bus/worktrees/codex-N`, on branch `agent/codex-N`. The lead keeps its full-width window. Use `up --layout split` for worker panes on the right of the lead instead.
-3. **Work.** Codex calls `get_task`, runs tests once on the clean worktree, makes changes and calls `report_done` with required `verification`: commands run and their last output lines. The configured self-check must pass or time out before review. `report_blocked` asks the lead a question. `amend_task` updates are typed into a busy worker's pane at once and taken into its running turn; the worker cannot report done before reading them.
+1. **Request.** You type into the lead pane. Claude reads the code, splits the work into independent tasks and calls `delegate_task` with an optional `acceptance` list. Items can be strings or objects `{text, cmd}`; the bus runs each `cmd` during reporting and approval. The lead prompt asks for 3–6 checkable items, including one thing that must NOT happen; workers see them numbered after the brief.
+2. **Delegate.** `delegate_task` selects `agent: "codex"` (default) or `agent: "claude"`, reusing a worker of that kind or opening a new pane in the background `workers` window. Names are `codex-N` or `claude-N`, with worktrees in `.agent-bus/worktrees/<name>` and branches `agent/<name>`. Both kinds share `--max-workers`. The lead keeps its full-width window. Use `up --layout split` for worker panes on the right of the lead instead.
+3. **Work.** The worker calls `get_task`, runs tests once on the clean worktree, makes changes and calls `report_done` with required `verification`: commands run and their last output lines. The configured self-check and acceptance commands must pass or time out before review. `report_blocked` asks the lead a question. `amend_task` updates reach busy Codex workers mid-turn. Busy Claude workers are never steered; their Stop hook delivers queued notices at turn end. A worker cannot report done before reading task updates.
 4. **Review.** The bus notifies Claude. Claude calls `get_task_diff`, which repeats the acceptance criteria and warns `Overlap: <path> is also changed by task #N` when two open tasks change the same file. Claude checks each criterion against the diff and verification output, reads files and runs tests in the worktree. Non-trivial diffs get an independent read-only review. Claude either calls `request_changes` (3 rounds max by default) or `approve_task` with an optional `rationale` naming the criteria checked. Every decision is appended to `.agent-bus/logs/reviews.jsonl`; from review round 2, `request_changes` reminds the lead to add a one-line rule to AGENTS.md / CLAUDE.md when the problem is a pattern.
-5. **Check and merge.** `get_task_diff` checks whether the changes still merge cleanly after other tasks have merged. If they conflict, Claude calls `request_changes` with `update_base: true`: the bus moves the worker's changes onto the latest branch, and the worker resolves conflict markers before anything is committed. On approval, the project check runs if configured with `--check`; then the changes are committed on the worker branch and merged with `git merge --no-ff` into the branch you started on.
+5. **Check and merge.** `get_task_diff` checks whether the changes still merge cleanly after other tasks have merged. If they conflict, Claude calls `request_changes` with `update_base: true`: the bus moves the worker's changes onto the latest branch, and the worker resolves conflict markers before anything is committed. On approval, the project check (if configured with `--check`) and acceptance commands run; then the changes are committed on the worker branch and merged with `git merge --no-ff` into the branch you started on.
 6. **Report.** Claude sums up the result for you.
 
 Agents share structured tasks, feedback and messages through the MCP server backed by SQLite. One-line `[agent-bus] ...` notices typed into idle panes wake them up; task updates can also reach busy workers. `wait_for_tasks` warns the lead once when a task exceeds `--task-budget-min`; the lead inspects it with `peek_worker`, then narrows it with `amend_task` or cancels it with `cancel_task`. See [docs/architecture.md](docs/architecture.md) for details.
@@ -268,7 +269,7 @@ The Rust binary reduces startup time and memory use compared with the last Node.
 
 Agents run unattended, and an approval prompt in a pane nobody watches would stall the team. By default, **neither agent asks for permission**:
 
-- Claude lead: `--dangerously-skip-permissions`
+- Claude lead and workers: `--dangerously-skip-permissions`
 - Codex workers: `--dangerously-bypass-approvals-and-sandbox` (no approvals, **no sandbox**, network allowed)
 
 Only run this on a machine and a repository you are willing to let the agents change.
@@ -277,7 +278,7 @@ Only run this on a machine and a repository you are willing to let the agents ch
 - Claude refuses this mode when run as root or with `sudo`.
 - With `up` or `run` without `--pr`, approved work is merged into your local branch for you to review before pushing. A successful `run --pr` pushes its run branch and opens a pull request.
 
-`agent-bus up --safe` (or `AGENT_BUS_SAFE_MODE=1`) brings back Claude's permission prompts and runs Codex with `-s workspace-write -a never`: writes only inside its worktree, no network, never asks.
+`agent-bus up --safe` (or `AGENT_BUS_SAFE_MODE=1`) brings back the Claude lead's permission prompts. Claude workers use `--permission-mode acceptEdits`, which permits edits but can still prompt for other actions. Codex uses `-s workspace-write -a never`: writes only inside its worktree, no network, never asks. Claude workers do not use the Codex sandbox.
 
 ## Configuration
 
@@ -288,10 +289,10 @@ Environment variables read by `agent-bus up` and `agent-bus run` (run budget app
 | `AGENT_BUS_SAFE_MODE` | `0` | `1` is the same as `up --safe` (see [Permissions](#permissions)) |
 | `AGENT_BUS_LAYOUT` | `background` | Same as `up --layout background\|split`; sessions created by older versions keep `split` |
 | `AGENT_BUS_CODEX_ARGS` | `--dangerously-bypass-approvals-and-sandbox` (`-s workspace-write -a never` with `--safe`) | Replaces the default Codex flags. Never combine the bypass flag with `-a`: Codex exits with an error. Add e.g. `-m <model>` |
-| `AGENT_BUS_CLAUDE_ARGS` | (empty) | Extra Claude flags, e.g. `--model opus`. `--dangerously-skip-permissions` is added unless `--safe` |
-| `AGENT_BUS_CODEX_BIN` / `AGENT_BUS_CLAUDE_BIN` | `codex` / `claude` | |
+| `AGENT_BUS_CLAUDE_ARGS` | (empty) | Extra Claude lead flags, e.g. `--model opus`. `--dangerously-skip-permissions` is added unless `--safe`; these extras are not used for workers |
+| `AGENT_BUS_CODEX_BIN` / `AGENT_BUS_CLAUDE_BIN` | `codex` / `claude` | Worker executables; `AGENT_BUS_CLAUDE_BIN` also selects the lead executable |
 | `AGENT_BUS_CODEX_TRUST` | `1` | Mark worker worktrees as trusted so Codex does not prompt at startup |
-| `AGENT_BUS_CODEX_STEER` | `1` | Type task updates, cancellations and lead messages into a busy worker's pane at once (Codex injects them into the running turn). `0` holds them until the turn ends |
+| `AGENT_BUS_CODEX_STEER` | `1` | Type task updates, cancellations and lead messages into busy Codex workers' panes at once. `0` holds them until turn end; busy Claude workers always wait for their Stop hook |
 | `AGENT_BUS_ENTER_DELAY_MS` | `700` | Pause before Enter when typing into a pane. Raise it if a TUI swallows the Enter |
 | `AGENT_BUS_CHECK_CMD` | (none) | Same as `up --check`: self-check before `report_done` and required check before `approve_task` merges |
 | `AGENT_BUS_TASK_BUDGET_MIN` | `60` | Same as `up --task-budget-min N`: warn once per task after N minutes open; `0` disables |
@@ -306,13 +307,31 @@ agent-bus **never edits your config files**. Everything is passed as launch flag
 
 The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in a commit.
 
+### Project file (validation only)
+
+`agent-bus.toml` currently has a loader and validation only; wiring into `up`/`run` is planned. Neither command reads the file yet, so it does not change session settings or select worker roles. Copy [agent-bus.example.toml](agent-bus.example.toml) to the repository root to try `agent-bus config check`.
+
+The file accepts optional `[session]` settings (`max_workers`, `max_rounds`, `check`, `task_budget_min`, `run_budget_min`, `layout`, `safe`), `[roles]` (`implementer`, `reviewer`), and `[agents.codex]` / `[agents.claude]` (`bin`, `args`). Layout must be `background` or `split`; role values and agent names must be `codex` or `claude`. Unknown keys and invalid types or values are errors. `config check` prints explicit values using session metadata names, or `No agent-bus.toml found.` when absent, and exits non-zero on errors. It does not start agents or modify the bus database.
+
+Claude worker launches read session metadata `claude_bin` (saved by `up` from `AGENT_BUS_CLAUDE_BIN`, default `claude`) and optional `claude_worker_args`. Without an arguments override, workers use the permission flags described above. These are separate from the lead's extra `AGENT_BUS_CLAUDE_ARGS`; the project file does not set live metadata yet.
+
 ## MCP tools
 
-| Lead (Claude) | Worker (Codex) | Both |
+| Lead (Claude) | Worker (Codex or Claude) | Both |
 |---|---|---|
 | `delegate_task`, `wait_for_tasks`, `get_task_diff`, `request_changes`, `approve_task`, `amend_task`, `cancel_task`, `peek_worker`, `restart_worker`, `stop_worker`, `finish_run` | `get_task`, `report_done`, `report_blocked` | `send_message`, `read_inbox`, `list_status` |
 
-`restart_worker` relaunches a stopped or stuck worker in its existing pane (or replaces a missing pane), keeping its task, branch, worktree and uncommitted changes. Optional `codex_args` updates the session arguments for every later worker launch; `""` clears them. Automatic delegation also revives stopped workers with no open task, a clean worktree and a branch merged into `HEAD`.
+`delegate_task` accepts `agent: "codex"` or `agent: "claude"`. If `worker` names an existing worker and `agent` is omitted, that worker's kind is used; if both are provided, they must match. Otherwise the default is Codex. Both kinds share the worker limit: if idle workers of another kind occupy all slots, the response includes `worker slots are used`; stop one with `stop_worker` or delegate to its kind.
+
+An `acceptance` list can mix plain text and commands:
+
+```json
+{"agent": "claude", "title": "Fix order search", "brief": "Fix order search and add a regression test.", "acceptance": ["No unrelated files change", {"text": "Tests pass", "cmd": "cargo test"}]}
+```
+
+Commands run sequentially with `bash -c` in the worker's worktree at `report_done` and again at `approve_task`, even without a project check. Each acceptance run has one total timeout of min(`AGENT_BUS_CHECK_TIMEOUT_SEC`, 270 seconds), separate from the project check. A failed command refuses reporting or approval; a timeout allows reporting but refuses approval. Successful runs report counts such as `Acceptance commands: 1/1 passed.` Set `approve_task`'s `skip_check` only for failures unrelated to the task: it skips both the project check and acceptance commands. Text-only criteria remain for the lead to review; `cmd` is optional on objects.
+
+`restart_worker` relaunches a stopped or stuck worker in its existing pane (or replaces a missing pane), keeping its kind, task, branch, worktree and uncommitted changes. Optional `codex_args` updates the session arguments for later Codex launches; `""` clears them. Automatic delegation also revives stopped workers of the requested kind with no open task, a clean worktree and a branch merged into `HEAD`.
 
 ## Limitations
 
@@ -320,7 +339,8 @@ The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in
 - If you are typing into a worker pane at the moment the bus types a notice, the two texts get mixed. Type into the lead pane, not into workers. Notices can reach a worker at any time, not only between turns.
 - Mid-turn updates rely on Codex's TUI: Enter while it works adds the text to the running turn (Codex 0.166 does this by default). An older Codex that queues the text instead still gets it, at the end of the turn.
 - `-c notify=...` overrides the `notify` in your `~/.codex/config.toml`, **only for worker sessions**.
-- With `--safe`, workers have no network (`workspace-write` sandbox). Commands that need the network fail and Codex sees the error; they do not hang.
+- Claude workers can show a folder-trust or bypass-confirmation prompt in a new worktree. The startup-stall notice reports that a worker has not started and includes a pane tail, but cannot answer the prompt; a person must handle it in that pane.
+- With `--safe`, Codex workers have no network (`workspace-write` sandbox). Commands that need the network fail and Codex sees the error; they do not hang. Claude workers use `acceptEdits`, not this sandbox.
 - Conflicts are detected before approval (needs git ≥ 2.38) and sent back to the worker. If a merge still fails (e.g. you committed to the branch in the meantime), the bus runs `merge --abort` and tells the lead. The lead refuses to merge while your main repo is on a different branch than the one `agent-bus up` started on.
 - The project check runs on the worker's changes on top of the commit the task started from, not on the merged result. When `get_task_diff` says the branch moved, the lead can have the worker update first (`update_base`).
 - If a worker dies mid-task, the lead is told once and can `cancel_task` (which discards that worker's uncommitted changes) and delegate again.

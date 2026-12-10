@@ -1,6 +1,6 @@
 # Architecture
 
-agent-bus has no daemon. Each agent (the Claude lead and every Codex worker) spawns its own `agent-bus mcp` process over stdio. Those processes share one SQLite database, `<repo>/.agent-bus/bus.db`, and wake each other up by typing into tmux panes.
+agent-bus has no daemon. Each agent (the Claude lead and every Codex or Claude worker) spawns its own `agent-bus mcp` process over stdio. Those processes share one SQLite database, `<repo>/.agent-bus/bus.db`, and wake each other up through tmux notices or Claude Stop hooks.
 
 ## Source layout
 
@@ -8,12 +8,15 @@ agent-bus has no daemon. Each agent (the Claude lead and every Codex worker) spa
 Cargo.toml          crate metadata and version
 src/
   main.rs           binary entry: argv dispatch, help, error and hook-panic handling
-  commands/         user commands (up, status, view, down) and internal ones (hook, register-lead, mark-stopped)
+  commands/         user commands (up, run, config check, status, view, down) and internal ones (hook, register-lead, mark-stopped)
   core/             session state and domain logic
     db.rs             SQLite schema, types and queries (rusqlite)
     context.rs        per-process session context and state-directory paths
     delivery.rs       waking agents up: one-line notices typed into idle panes
-    workers.rs        worker lifecycle: worktree, Codex launch script, pane, reuse, stop
+    workers.rs        worker lifecycle: worktree, pane, reuse, restart, stop
+    adapters.rs       Codex/Claude launch scripts and per-worker CLI configuration
+    acceptance.rs     string/object criteria and sequential acceptance command runner
+    config.rs         agent-bus.toml loader, validation and metadata mapping
     tasks.rs          task operations shared by tools (cancel)
   mcp/              rmcp server and tools
     server.rs         picks the tool set from AGENT_NAME
@@ -41,13 +44,18 @@ Dependencies point one way: `commands`, `mcp`, `hooks` → `core` → `infra`; `
 | Path | Content |
 |---|---|
 | `bus.db` | SQLite: `meta`, `agents`, `tasks`, `messages` |
-| `worktrees/codex-N/` | one git worktree per worker, on branch `agent/codex-N` |
-| `run/lead.sh`, `run/codex-N.sh` | generated launch scripts |
+| `worktrees/<name>/` | one git worktree per worker (`codex-N` or `claude-N`), on branch `agent/<name>` |
+| `run/lead.sh`, `run/<name>.sh` | generated launch scripts |
+| `run/<name>-mcp.json`, `run/<name>-settings.json` | per-worker MCP configuration and hooks for Claude workers |
 | `lead-prompt.md`, `claude-mcp.json`, `claude-settings.json` | generated Claude flags |
 | `logs/hooks.log` | errors raised inside hooks |
 | `logs/reviews.jsonl` | append-only approve / request_changes decisions |
 
 The `meta` table holds the session configuration written once by `up`: repo root, main branch, worker and review limits, the absolute path of the running binary (`context::self_exe()`, stored as `meta.cli`), Codex arguments, `PATH`, the project check command, and the tmux socket. Processes started by Codex run with a filtered environment and without `$TMUX`, so they read everything from `meta` and talk to tmux through the saved socket. Generated scripts, hook commands and MCP clients invoke the binary directly.
+
+`core/adapters.rs` selects the launcher from `agents.kind`, an additive nullable `TEXT` column; `NULL` means Codex for existing workers. Codex uses process-local `-c` overrides. Claude uses its own MCP/settings files and worker Stop/UserPromptSubmit hooks, separate from the lead's files. `up` saves `claude_bin` from `AGENT_BUS_CLAUDE_BIN` (default `claude`). The adapter reads optional `claude_worker_args`, falling back to `--dangerously-skip-permissions`, or `--permission-mode acceptEdits` when `permission_mode` is `safe`; the lead's extra `AGENT_BUS_CLAUDE_ARGS` are not worker arguments.
+
+`agent-bus.toml` currently has a loader and validation only; wiring into `up`/`run` is planned. Only `agent-bus config check` loads it from the git root and prints explicit metadata contributions, without opening the bus database or starting agents. The optional session, role and agent tables are illustrated in `agent-bus.example.toml`; unknown keys, invalid types, layouts or agent kinds are rejected. The resolution helper defines CLI > environment > file > default precedence for future wiring; role declarations do not yet select workers.
 
 ### Run mode
 
@@ -71,9 +79,10 @@ The session's status bar runs the absolute binary with `AGENT_BUS_DIR` and `stat
 
 An agent only reacts while it is in a turn, so every agent has a status: `idle`, `busy` or `stopped`.
 
-- `deliver(name)` claims undelivered messages in an `IMMEDIATE` transaction. If the agent is idle, it marks them delivered, sets the agent busy and types one line, `[agent-bus] ...`, into its pane. A busy agent keeps its messages queued, with one exception: a busy **worker** gets `STEER_KINDS` (`task_amended`, `task_cancelled`, lead `message`) at once. In Codex's TUI, Enter during a running turn injects the text into that turn, so the worker reacts at its next step instead of finishing the old version first. `AGENT_BUS_CODEX_STEER=0` (`meta.codex_steer`) turns this off. The lead is never typed into while busy: that pane is where the user types.
+- `deliver(name)` claims undelivered messages in an `IMMEDIATE` transaction. If the agent is idle, it marks them delivered, sets the agent busy and types one line, `[agent-bus] ...`, into its pane. A busy agent keeps its messages queued, with one exception: a busy **Codex worker** gets `STEER_KINDS` (`task_amended`, `task_cancelled`, lead `message`) at once. In Codex's TUI, Enter during a running turn injects the text into that turn, so the worker reacts at its next step instead of finishing the old version first. `AGENT_BUS_CODEX_STEER=0` (`meta.codex_steer`) turns this off. The lead and busy Claude workers are never steered.
 - **Codex** runs `hook codex-notify` at the end of each turn (`agent-turn-complete`). The hook marks the worker idle and delivers what is queued. If the worker ended its turn without `report_done` / `report_blocked`, the bus sends a reminder (twice at most), then tells the lead with a `worker_stalled` message.
-- **Claude**: `UserPromptSubmit` marks the lead busy. `Stop` either blocks the stop with `{"decision":"block","reason":"[agent-bus] ..."}` when messages are waiting, so Claude keeps working, or marks the lead idle.
+- **Claude lead**: `UserPromptSubmit` marks the lead busy. `Stop` either blocks the stop with `{"decision":"block","reason":"[agent-bus] ..."}` when messages are waiting, so Claude keeps working, or marks the lead idle.
+- **Claude workers**: `claude_worker_busy` handles UserPromptSubmit; `claude_worker_stop` runs the shared `hooks/worker.rs` turn-end logic, including the same reminders and stall notice as Codex. It delivers queued notices through a blocking Stop-hook response instead of typing into the busy pane; delivery does not mark messages read. With nothing pending it leaves the worker idle.
 - Hooks never fail the agent's session: errors are logged to `logs/hooks.log` and the process exits 0.
 
 ## Task lifecycle
@@ -88,7 +97,8 @@ assigned ──get_task──► in_progress ──report_done──► done ─
 any open status ──cancel_task / stop_worker──► cancelled
 ```
 
-- `restart_worker` preserves the task, branch, worktree and index, resets `stall_nudges`, regenerates the launch script from current meta, and uses `respawn-pane -k` when the pane exists and is still owned by that worker. Otherwise it creates a pane in the background `workers` window, or splits from the lead in split mode. Optional `codex_args` updates meta for all later launches.
+- `delegate_task` accepts `agent: "codex"` (default) or `agent: "claude"`; names are numbered independently as `codex-N` and `claude-N`. A supplied `worker` without `agent` uses that worker's kind; when both are supplied they must match. Reuse and revival select the requested kind, while both kinds share `max_workers`. When idle workers of another kind fill the limit, the response includes `worker slots are used` and asks the lead to stop one or use that kind.
+- `restart_worker` preserves the worker kind, task, branch, worktree and index, resets `stall_nudges`, regenerates the launch script from current meta, and uses `respawn-pane -k` when the pane exists and is still owned by that worker. Otherwise it creates a pane in the background `workers` window, or splits from the lead in split mode. Optional `codex_args` updates meta for later Codex launches.
 - `request_changes` is limited by `--max-rounds` (3 by default).
 - The lead answering a blocked task with `send_message` (with `task_id`) moves it back to `in_progress`.
 - `cancel_task` frees the worker, discards its uncommitted changes (`git reset --hard <base> && git clean -fd`) so it can be reused, and tells it to stop. `stop_worker` cancels the worker's open task but keeps its changes.
@@ -97,7 +107,9 @@ any open status ──cancel_task / stop_worker──► cancelled
 
 Workers run tests once on the clean worktree before edits. `report_done` requires `verification`: commands run and their last output lines, so workers prove their work before review. When `meta.check_cmd` is set by `agent-bus up --check "<cmd>"`, reporting first runs it in the worker's worktree with a timeout of min(check timeout, 270 s). A failure refuses `report_done` for the worker to fix; a timeout allows reporting. `approve_task` runs the check again.
 
-`delegate_task` accepts an optional `acceptance` list of checkable criteria, one criterion per item, including at least one thing that must NOT happen. `get_task` numbers them after the brief, and `get_task_diff` repeats them so the lead checks the diff and evidence against stated criteria. When two open tasks change the same file, the diff includes `Overlap: <path> is also changed by task #N`. The lead prompt and skill call for an independent read-only review of non-trivial diffs, with findings verified before use.
+`delegate_task` accepts an optional `acceptance` list of checkable criteria: strings or objects `{text, cmd}` (with `cmd` optional), including at least one thing that must NOT happen. `get_task` numbers them after the brief, and `get_task_diff` repeats them so the lead checks the diff and evidence against stated criteria. When two open tasks change the same file, the diff includes `Overlap: <path> is also changed by task #N`. The lead prompt and skill call for an independent read-only review of non-trivial diffs, with findings verified before use.
+
+`core/acceptance.rs` runs command criteria sequentially with `bash -c` in the worker's worktree at both `report_done` and `approve_task`, even without `check_cmd`. All commands in one run share a total timeout of min(check timeout, 270 s), separate from the project check. It stops at the first failure and includes the criterion, command and output tail. Failure refuses reporting; timeout allows reporting with a note. Failure or timeout at approval commits nothing. Cancellation also refuses the operation. Successful command runs append counts such as `Acceptance commands: 1/1 passed.`; text-only criteria remain manual. `approve_task`'s `skip_check` skips both the project check and acceptance commands.
 
 `approve_task` accepts an optional `rationale`. Every approve / `request_changes` decision is appended to `.agent-bus/logs/reviews.jsonl`; `agent-bus status --reviews [N]` shows the last N. From review round 2, `request_changes` reminds the lead to add a one-line rule to AGENTS.md / CLAUDE.md when the problem is a pattern, so repeated feedback becomes a shared lesson.
 
@@ -105,7 +117,7 @@ Workers run tests once on the clean worktree before edits. `report_done` require
 
 ## Updating a running task
 
-`amend_task` stores the lead's note as a `task_amended` message for the worker and types a notice into the worker's pane at once, even mid-turn (see above). `get_task` lists every such note after the brief ("Updates from the lead"), and reading the task marks them read. `report_done` is refused while the worker has unread updates for that task: a safety net for a notice that got lost (e.g. typed while Codex was still starting) or a Codex that only queues it, so the update is applied before the lead reviews anything.
+`amend_task` stores the lead's note as a `task_amended` message for the worker. Busy Codex workers get a notice mid-turn when steering is enabled; busy Claude workers receive it through their Stop hook at turn end. `get_task` lists every such note after the brief ("Updates from the lead"), and reading the task marks them read. `report_done` is refused while the worker has unread updates for that task: a safety net for a notice that got lost (e.g. typed while Codex was still starting) or a Codex that only queues it, so the update is applied before the lead reviews anything.
 
 A Codex `PostToolUse` hook returning `additionalContext` would be another way in, but non-managed hooks need manual trust, and skipping it (`--dangerously-bypass-hook-trust`) would also run any untrusted hook that the repository itself ships. agent-bus does not use Codex hooks.
 
@@ -121,7 +133,7 @@ For a live worker still holding an `assigned` task, `wait_for_tasks` posts one `
 
 ## Permissions
 
-By default the lead runs with `--dangerously-skip-permissions` and workers with `--dangerously-bypass-approvals-and-sandbox` (must be used without `-a`, or Codex exits). `up --safe` switches to normal Claude prompts and `-s workspace-write -a never` for Codex. The mode is stored in `meta.permission_mode`.
+By default the Claude lead and workers run with `--dangerously-skip-permissions`, and Codex workers with `--dangerously-bypass-approvals-and-sandbox` (must be used without `-a`, or Codex exits). `up --safe` switches the lead to normal Claude prompts, Claude workers to `--permission-mode acceptEdits`, and Codex to `-s workspace-write -a never`. The mode is stored in `meta.permission_mode`. Claude workers can still show worktree-trust or bypass-confirmation prompts; startup-stall notices expose the pane output but cannot answer them.
 
 ## Git
 
