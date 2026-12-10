@@ -148,7 +148,12 @@ fn keep_tail(output: &mut String, keep: usize) {
     }
 }
 
+/// After bash is gone, how long to keep reading output that is already in the pipes.
+const DRAIN_MS: u64 = 250;
+
 /// Run bash in its own process group; timeout/cancellation kills the whole group.
+/// The call ends when bash does: a job it left running may keep the pipes open (and may have
+/// left the group, out of reach of the kill), so end-of-file is not waited for beyond `DRAIN_MS`.
 pub async fn run_shell(command: &str, opts: ShellOptions<'_>) -> ShellResult {
     let mut process = tokio::process::Command::new("bash");
     process
@@ -213,6 +218,9 @@ pub async fn run_shell(command: &str, opts: ShellOptions<'_>) -> ShellResult {
         }
     };
     tokio::pin!(cancel);
+    // Armed when bash exits; until then it never fires.
+    let drain = tokio::time::sleep(Duration::from_secs(u32::MAX.into()));
+    tokio::pin!(drain);
     while status.is_none() || !out_done || !err_done {
         tokio::select! {
             n = stdout.read(&mut out_buf), if !out_done => match n {
@@ -228,13 +236,16 @@ pub async fn run_shell(command: &str, opts: ShellOptions<'_>) -> ShellResult {
                     Ok(status) => status.code(),
                     Err(error) => { output.push_str(&format!("\n{error}")); None }
                 });
+                drain.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(DRAIN_MS));
             },
-            _ = &mut timer, if !timed_out => {
+            _ = &mut drain, if status.is_some() => break,
+            // Once bash has exited, its result stands: a late timer or cancel changes nothing.
+            _ = &mut timer, if !timed_out && status.is_none() => {
                 timed_out = true;
                 // SAFETY: negative PID addresses the child's dedicated process group.
                 unsafe { libc::kill(-pid, libc::SIGKILL); }
             },
-            _ = &mut cancel, if !cancelled => {
+            _ = &mut cancel, if !cancelled && status.is_none() => {
                 cancelled = true;
                 // SAFETY: negative PID addresses the child's dedicated process group.
                 unsafe { libc::kill(-pid, libc::SIGKILL); }
@@ -368,6 +379,34 @@ mod tests {
         .await;
         assert!(r.timed_out && !r.ok && !r.output.contains("never"));
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn run_shell_returns_when_the_command_exits_even_if_a_job_keeps_the_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        // A check that leaves a background job behind has still finished, with its own exit code.
+        let start = Instant::now();
+        let r = run_shell("sleep 4 & echo started", options(dir.path())).await;
+        assert!(r.ok && !r.timed_out, "{}", r.output);
+        assert_eq!(r.code, Some(0));
+        assert!(r.output.contains("started"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // Output written just before the exit is still collected.
+        let r = run_shell("sleep 4 & seq 1 20000; exit 3", options(dir.path())).await;
+        assert_eq!(r.code, Some(3));
+        assert!(r.output.trim_end().ends_with("20000"));
+        // A job that left the process group survives the kill; the call must not wait for it.
+        let start = Instant::now();
+        let r = run_shell(
+            "perl -MPOSIX -e 'setsid(); sleep 4' & sleep 30",
+            ShellOptions {
+                timeout_ms: 300,
+                ..options(dir.path())
+            },
+        )
+        .await;
+        assert!(r.timed_out && !r.ok);
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]
