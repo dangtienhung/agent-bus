@@ -86,9 +86,27 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "acceptance": {
-            "description": "Checkable acceptance criteria, one per item. Include at least one about what must NOT happen. Shown to the worker and again in get_task_diff.",
+            "description": "Checkable acceptance criteria: strings or objects {text, cmd?}. Commands run in the worker's worktree at report_done and approve_task. Include at least one about what must NOT happen. Shown to the worker and again in get_task_diff.",
             "items": {
-              "type": "string"
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "properties": {
+                    "cmd": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "text"
+                  ],
+                  "type": "object"
+                }
+              ]
             },
             "type": "array"
           },

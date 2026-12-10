@@ -391,7 +391,13 @@ async fn scenario(h: &Harness) {
     );
 
     step("Lead delegates task #1 → worker codex-1 is spawned");
-    let mut out = call!(lead, "delegate_task", {"title": "Add sub", "brief": "Add a sub(a, b) function to app.js, exported like add. Write a test if you can."});
+    let acceptance = json!([
+        "Must not delete user files",
+        {"text": "Keep the exports readable"},
+        {"text": "Test file exists in the worktree", "cmd": "test -f app.test.js"},
+        {"text": "No acceptance failure marker", "cmd": "test ! -e ACCEPTANCE_FAIL || { echo acceptance-failed; exit 7; }"}
+    ]);
+    let mut out = call!(lead, "delegate_task", {"title": "Add sub", "brief": "Add a sub(a, b) function to app.js, exported like add. Write a test if you can.", "acceptance": acceptance});
     println!("  {out}");
     let worker_pane = h.agent("codex-1", "pane_id").expect("worker pane exists");
     assert!(!worker_pane.is_empty());
@@ -486,6 +492,18 @@ async fn scenario(h: &Harness) {
     );
     out = call!(worker, "get_task");
     has!(out, "Add sub");
+    has!(out, "1. Must not delete user files");
+    has!(
+        out,
+        "3. Test file exists in the worktree (checked by: `test -f app.test.js`)"
+    );
+    let stored: String = h
+        .db()
+        .query_row("SELECT acceptance FROM tasks WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&stored).unwrap(), acceptance);
     append(
         wt.join("app.js"),
         "export const sub = (a, b) => a + b; // deliberate bug\n",
@@ -512,6 +530,30 @@ async fn scenario(h: &Harness) {
         0
     );
     fs::remove_file(wt.join("CHECK_FAIL")).unwrap();
+    step("A failing acceptance command refuses completion without notifying the lead");
+    fs::write(wt.join("ACCEPTANCE_FAIL"), "fail\n").unwrap();
+    out = call_err!(worker, "report_done", {"task_id": 1, "summary": "Added sub and a test", "verification": "project check: passed"});
+    for needle in [
+        "criterion #4",
+        "No acceptance failure marker",
+        "command `test ! -e ACCEPTANCE_FAIL",
+        "exit code 7",
+        "acceptance-failed",
+    ] {
+        has!(out, needle);
+    }
+    assert_eq!(h.task_status(1), "in_progress");
+    assert_eq!(
+        h.db()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE kind = 'task_done'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    fs::remove_file(wt.join("ACCEPTANCE_FAIL")).unwrap();
     // rmcp sends notifications/cancelled when this timed-out request future is dropped.
     let cancelled_wait = timeout(
         Duration::from_millis(300),
@@ -524,6 +566,7 @@ async fn scenario(h: &Harness) {
     );
     out = call!(worker, "report_done", {"task_id": 1, "summary": "Added sub to app.js, added app.test.js", "verification": "test ! -e CHECK_FAIL\nexit 0 (no output)"});
     has!(out, &format!("Bus check `{CHECK}` passed in "));
+    has!(out, "Acceptance commands: 2/2 passed.");
     let summary: String = h
         .db()
         .query_row("SELECT summary FROM tasks WHERE id = 1", [], |r| r.get(0))
@@ -533,6 +576,7 @@ async fn scenario(h: &Harness) {
         "## Verification\ntest ! -e CHECK_FAIL\nexit 0 (no output)"
     );
     has!(summary, &format!("Bus check `{CHECK}` passed in "));
+    has!(summary, "Acceptance commands: 2/2 passed.");
     let message: String = h
         .db()
         .query_row(
@@ -561,6 +605,7 @@ async fn scenario(h: &Harness) {
         "+export const sub",
         "Comparing: task base",
         "Merge check: main has not moved since the task started",
+        "3. Test file exists in the worktree (checked by: `test -f app.test.js`)",
     ] {
         has!(out, needle);
     }
@@ -633,13 +678,27 @@ async fn scenario(h: &Harness) {
         1
     );
     let start = Instant::now();
+    report_state
+        .execute(
+            "UPDATE tasks SET acceptance = ?1 WHERE id = 1",
+            [json!([{"text":"Slow criterion", "cmd":"sleep 30"}]).to_string()],
+        )
+        .unwrap();
     out = call!(slow_worker, "report_done", {"task_id": 1, "summary": "Fixed sub to a - b", "verification": "test ! -e CHECK_FAIL\nexit 0 (no output)"});
     let timeout_note = "Bus check `sleep 30` did not finish within 1 s at report_done; it runs again at approve_task.";
     has!(out, timeout_note);
+    has!(out, "total 1 s acceptance timeout (0/1 passed)");
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(h.task_status(1), "done");
     let message: String = h.db().query_row("SELECT body FROM messages WHERE kind = 'task_done' AND task_id = 1 ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
     has!(message, timeout_note);
+    has!(message, "Acceptance commands run again at approve_task.");
+    report_state
+        .execute(
+            "UPDATE tasks SET acceptance = ?1 WHERE id = 1",
+            [acceptance.to_string()],
+        )
+        .unwrap();
     slow_worker.cancel().await.unwrap();
     report_state
         .execute(
@@ -665,7 +724,7 @@ async fn scenario(h: &Harness) {
     ] {
         has!(out, needle);
     }
-    lacks!(out, "app.test.js");
+    lacks!(out, "diff --git a/app.test.js");
     out = call!(lead, "get_task_diff", {"task_id": 1, "scope": "full", "files": ["app.test.js"]});
     has!(out, "+// test");
     lacks!(out, "+export const sub");
@@ -691,10 +750,29 @@ async fn scenario(h: &Harness) {
     );
     fs::remove_file(wt.join("CHECK_FAIL")).unwrap();
     println!("  approve refused while the project check fails, with the check's output ✓");
+    fs::write(wt.join("ACCEPTANCE_FAIL"), "fail\n").unwrap();
+    out = call_err!(lead, "approve_task", {"task_id": 1});
+    for needle in [
+        "criterion #4",
+        "No acceptance failure marker",
+        "exit code 7",
+        "acceptance-failed",
+        "Nothing was committed",
+    ] {
+        has!(out, needle);
+    }
+    assert_eq!(h.task_status(1), "done");
+    assert_eq!(
+        h.git(&["rev-list", "--count", "main..agent/codex-1"])
+            .trim(),
+        "0"
+    );
+    fs::remove_file(wt.join("ACCEPTANCE_FAIL")).unwrap();
     out = call!(lead, "approve_task", {"task_id": 1});
     println!("  {out}");
     has!(out, "merged");
     has!(out, &format!("Check `{CHECK}` passed"));
+    has!(out, "Acceptance commands: 2/2 passed.");
     has!(read(h.repo.join("app.js")), "a - b");
     assert!(h.repo.join("app.test.js").exists());
     println!(

@@ -75,7 +75,7 @@ fn check_merge(t: &Task, worktree: &Path, tree: &str) -> anyhow::Result<MergeChe
     })
 }
 
-fn acceptance_section(heading: &str, criteria: &[String]) -> String {
+fn acceptance_section(heading: &str, criteria: &[Criterion]) -> String {
     if criteria.is_empty() {
         return String::new();
     }
@@ -379,12 +379,7 @@ impl BusServer {
             let tree = snapshot_tree(dir)?;
             let d = tree_diff(dir, from, &tree, a.max_chars as usize, a.files.as_deref())?;
             let merge = check_merge(&t, dir, &tree)?;
-            let acceptance = t
-                .acceptance
-                .as_deref()
-                .map(serde_json::from_str::<Vec<String>>)
-                .transpose()?
-                .unwrap_or_default();
+            let acceptance = crate::core::acceptance::parse(t.acceptance.as_deref())?;
             let acceptance = acceptance_section(
                 "Acceptance criteria (check each before approve_task):",
                 &acceptance,
@@ -612,6 +607,7 @@ impl BusServer {
             let worktree = w
                 .worktree
                 .as_deref()
+                .filter(|dir| !dir.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", t.worker))?;
             let dir = Path::new(worktree);
             if a.merge {
@@ -667,6 +663,22 @@ impl BusServer {
                 checked = format!(" Check `{}` passed.", c.check_cmd);
             } else if !c.check_cmd.is_empty() {
                 checked = " Check skipped.".into();
+            }
+            if !a.skip_check {
+                use crate::core::acceptance::{self, Failure};
+                let criteria = acceptance::parse(t.acceptance.as_deref())?;
+                match acceptance::run(&criteria, ShellOptions {
+                    cwd: dir,
+                    env: vec![("PATH".into(), c.path_env.clone())],
+                    timeout_ms: c.check_timeout_sec.min(270) * 1000,
+                    cancel: Some(call.ct.clone()),
+                    keep_chars: CHECK_OUTPUT_CHARS,
+                }).await {
+                    Ok(note) if !note.is_empty() => checked.push_str(&format!(" {note}")),
+                    Ok(_) => {},
+                    Err(Failure::Cancelled) => return Ok(fail("approve_task was cancelled while the acceptance commands were running. Nothing was committed.")),
+                    Err(Failure::Failed(detail) | Failure::TimedOut(detail)) => return Ok(fail(format!("Not approved: {detail}\nNothing was committed.\n\nSend the failure to the worker with request_changes. Use skip_check only if the failure is not caused by this task."))),
+                }
             }
             let committed = commit_all(
                 dir,
@@ -934,6 +946,19 @@ mod tests {
         assert_eq!(acceptance_section("Acceptance criteria (check each before approve_task):", &criteria),
             "\n\nAcceptance criteria (check each before approve_task):\n1. The command succeeds\n2. Must not delete user files");
         assert_eq!(acceptance_section("## Acceptance criteria", &[]), "");
+        let mixed = crate::core::acceptance::parse(Some(
+            r#"["Manual", {"text":"Readable"}, {"text":"Checked", "cmd":"true"}]"#,
+        ))
+        .unwrap();
+        for heading in [
+            "## Acceptance criteria",
+            "Acceptance criteria (check each before approve_task):",
+        ] {
+            assert_eq!(
+                acceptance_section(heading, &mixed),
+                format!("\n\n{heading}\n1. Manual\n2. Readable\n3. Checked (checked by: `true`)")
+            );
+        }
         let args: DelegateTask = serde_json::from_value(serde_json::json!({
             "title": "Task", "brief": "Original instructions"
         }))

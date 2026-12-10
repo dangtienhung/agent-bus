@@ -1,3 +1,4 @@
+pub use crate::core::acceptance::Criterion;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -85,10 +86,10 @@ pub const CANCEL_TASK_DESCRIPTION: &str =
 pub struct DelegateTask {
     #[serde(default)]
     #[schemars(
-        description = "Checkable acceptance criteria, one per item. Include at least one about what must NOT happen. Shown to the worker and again in get_task_diff.",
-        with = "Vec<String>"
+        description = "Checkable acceptance criteria: strings or objects {text, cmd?}. Commands run in the worker's worktree at report_done and approve_task. Include at least one about what must NOT happen. Shown to the worker and again in get_task_diff.",
+        with = "Vec<Criterion>"
     )]
-    pub acceptance: Option<Vec<String>>,
+    pub acceptance: Option<Vec<Criterion>>,
     #[schemars(description = "Short task title", length(min = 3))]
     pub title: String,
     #[schemars(

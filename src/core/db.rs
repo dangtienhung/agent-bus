@@ -137,7 +137,7 @@ pub struct TaskQuery<'a> {
     pub limit: Option<u32>,
 }
 pub struct NewTask<'a> {
-    pub acceptance: Option<&'a [String]>,
+    pub acceptance: Option<&'a [super::acceptance::Criterion]>,
     pub title: &'a str,
     pub brief: &'a str,
     pub worker: &'a str,
@@ -623,7 +623,10 @@ mod tests {
             assert_eq!(task.brief, "unchanged");
             if acceptance.is_some_and(|items| !items.is_empty()) {
                 let raw = task.acceptance.unwrap();
-                assert_eq!(serde_json::from_str::<Vec<String>>(&raw).unwrap(), criteria);
+                assert_eq!(
+                    serde_json::from_str::<Vec<super::super::acceptance::Criterion>>(&raw).unwrap(),
+                    criteria
+                );
                 let sql: String = db
                     .query_row("SELECT acceptance FROM tasks WHERE id = ?", [id], |row| {
                         row.get(0)
