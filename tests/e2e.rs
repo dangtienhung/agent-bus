@@ -508,6 +508,74 @@ async fn scenario(h: &Harness) {
         })
         .unwrap();
     assert_eq!(serde_json::from_str::<Value>(&stored).unwrap(), acceptance);
+    step("Codex and Gemini lead hooks release queued notices without hook output");
+    assert_eq!(h.agent("lead", "status").as_deref(), Some("busy"));
+    let progress = h.repo.join(".agent-bus/run/progress.md");
+    fs::write(&progress, "progress sentinel").unwrap();
+    fs::File::open(&progress)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let modified = fs::metadata(&progress).unwrap().modified().unwrap();
+    let notify_lead = [
+        "hook",
+        "codex-notify",
+        "--agent",
+        "lead",
+        r#"{"type":"agent-turn-complete"}"#,
+    ];
+    let ignored = h.cli(&[
+        "hook",
+        "codex-notify",
+        "--agent",
+        "lead",
+        r#"{"type":"other"}"#,
+    ]);
+    assert!(ignored.status.success() && ignored.stdout.is_empty());
+    assert_eq!(h.agent("lead", "status").as_deref(), Some("busy"));
+    let hook = h.cli(&notify_lead);
+    assert!(hook.status.success() && hook.stdout.is_empty() && hook.stderr.is_empty());
+    assert_eq!(h.agent("lead", "status").as_deref(), Some("idle"));
+    has!(read(&progress), "# agent-bus session");
+    assert!(fs::metadata(&progress).unwrap().modified().unwrap() > modified);
+
+    call!(lead, "list_status");
+    assert_eq!(h.agent("lead", "status").as_deref(), Some("busy"));
+    out = call!(worker, "send_message", {"to":"lead","task_id":1,"text":"Codex lead hook probe"});
+    has!(out, "busy");
+    lacks!(
+        h.capture(&lead_pane).unwrap(),
+        "LEAD GOT: [agent-bus] message from codex-1 task #1"
+    );
+    let hook = h.cli(&notify_lead);
+    assert!(hook.status.success() && hook.stdout.is_empty() && hook.stderr.is_empty());
+    h.pane_has(
+        &lead_pane,
+        "LEAD GOT: [agent-bus] message from codex-1 task #1",
+        "Codex lead turn end delivers its queued notice",
+    )
+    .await;
+    assert_eq!(h.agent("lead", "status").as_deref(), Some("busy")); // Idle, then claimed for delivery.
+    has!(call!(lead, "read_inbox"), "Codex lead hook probe");
+
+    let hook = h.cli(&["hook", "gemini-lead-busy"]);
+    assert!(hook.status.success() && hook.stdout.is_empty() && hook.stderr.is_empty());
+    assert_eq!(h.agent("lead", "status").as_deref(), Some("busy"));
+    out = call!(worker, "send_message", {"to":"lead","text":"Gemini lead hook probe"});
+    has!(out, "busy");
+    let hook = h.cli(&["hook", "gemini-lead-stop"]);
+    assert!(hook.status.success() && hook.stdout.is_empty() && hook.stderr.is_empty());
+    h.pane_has(
+        &lead_pane,
+        "LEAD GOT: [agent-bus] message from codex-1. Call wait_for_tasks",
+        "Gemini lead turn end delivers its queued notice",
+    )
+    .await;
+    has!(call!(lead, "read_inbox"), "Gemini lead hook probe");
+    let hook = h.cli(&["hook", "gemini-lead-stop"]);
+    assert!(hook.status.success() && hook.stdout.is_empty() && hook.stderr.is_empty());
+    assert_eq!(h.agent("lead", "status").as_deref(), Some("idle"));
+
     append(
         wt.join("app.js"),
         "export const sub = (a, b) => a + b; // deliberate bug\n",
@@ -571,6 +639,7 @@ async fn scenario(h: &Harness) {
         cancelled_wait.is_err(),
         "wait must be aborted rather than complete"
     );
+    assert!(h.cli(&notify_lead).status.success());
     out = call!(worker, "report_done", {"task_id": 1, "summary": "Added sub to app.js, added app.test.js", "remaining": "Ignore this detail for a completed outcome.", "verification": "test ! -e CHECK_FAIL\nexit 0 (no output)"});
     has!(out, &format!("Bus check `{CHECK}` passed in "));
     has!(out, "Acceptance commands: 2/2 passed.");

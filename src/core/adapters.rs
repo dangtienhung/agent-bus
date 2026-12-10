@@ -14,6 +14,15 @@ pub const BYPASS_CLAUDE_WORKER_ARGS: &str = "--dangerously-skip-permissions";
 pub const SAFE_GEMINI_WORKER_ARGS: &str = "--approval-mode auto_edit";
 pub const BYPASS_GEMINI_WORKER_ARGS: &str = "--yolo";
 
+pub const LEAD_TOOL_TIMEOUT_SEC: u64 = 1800;
+// Lead launch wiring consumes these in the next implementation task.
+#[allow(dead_code)]
+pub const SAFE_CODEX_LEAD_ARGS: &str = "-s workspace-write -a on-request";
+#[allow(dead_code)]
+pub const BYPASS_GEMINI_LEAD_ARGS: &str = "--yolo";
+#[allow(dead_code)]
+pub const SAFE_GEMINI_LEAD_ARGS: &str = "";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentKind {
     Codex,
@@ -172,9 +181,29 @@ pub fn codex_overrides(
     path_env: &str,
     trust: bool,
 ) -> Vec<String> {
+    codex_agent_overrides(
+        &agent.name,
+        agent.worktree.as_deref().unwrap_or_default(),
+        bus_dir,
+        cli,
+        path_env,
+        trust,
+        300,
+    )
+}
+
+fn codex_agent_overrides(
+    name: &str,
+    cwd: &str,
+    bus_dir: &Path,
+    cli: &str,
+    path_env: &str,
+    trust: bool,
+    tool_timeout_sec: u64,
+) -> Vec<String> {
     let env = format!(
         "{{AGENT_NAME={},AGENT_BUS_DIR={},PATH={}}}",
-        toml_str(&agent.name),
+        toml_str(name),
         toml_str(&bus_dir.to_string_lossy()),
         toml_str(path_env)
     );
@@ -183,11 +212,11 @@ pub fn codex_overrides(
         "mcp_servers.agent_bus.args=[\"mcp\"]".into(),
         format!("mcp_servers.agent_bus.env={env}"),
         "mcp_servers.agent_bus.startup_timeout_sec=30".into(),
-        "mcp_servers.agent_bus.tool_timeout_sec=300".into(),
+        format!("mcp_servers.agent_bus.tool_timeout_sec={tool_timeout_sec}"),
         "mcp_servers.agent_bus.default_tools_approval_mode=\"approve\"".into(),
         format!(
             "notify=[{}]",
-            [cli, "hook", "codex-notify", "--agent", &agent.name]
+            [cli, "hook", "codex-notify", "--agent", name]
                 .into_iter()
                 .map(toml_str)
                 .collect::<Vec<_>>()
@@ -197,10 +226,62 @@ pub fn codex_overrides(
     if trust {
         overrides.push(format!(
             "projects={{{}={{trust_level=\"trusted\"}}}}",
-            toml_str(agent.worktree.as_deref().unwrap_or_default())
+            toml_str(cwd)
         ));
     }
     overrides
+}
+
+/// Runtime adapter for the lead selection/launch wiring in the next task.
+#[allow(dead_code)]
+pub fn codex_lead_overrides(
+    bus_dir: &Path,
+    cli: &str,
+    path_env: &str,
+    root: &Path,
+    trust: bool,
+    prompt: &str,
+) -> Vec<String> {
+    let mut overrides = codex_agent_overrides(
+        "lead",
+        &root.to_string_lossy(),
+        bus_dir,
+        cli,
+        path_env,
+        trust,
+        LEAD_TOOL_TIMEOUT_SEC,
+    );
+    overrides.push(format!("developer_instructions={}", toml_str(prompt)));
+    overrides
+}
+
+/// Runtime adapter for the lead selection/launch wiring in the next task.
+#[allow(dead_code)]
+pub fn gemini_lead_settings(bus_dir: &Path, cli: &str) -> anyhow::Result<serde_json::Value> {
+    for path in [bus_dir.to_string_lossy(), cli.into()] {
+        anyhow::ensure!(
+            !path.contains('$'),
+            "Gemini leads cannot run from a path containing '$': {path}"
+        );
+    }
+    let hook = |kind| {
+        serde_json::json!([{"hooks": [{"type": "command", "command": format!(
+            "AGENT_BUS_DIR={} {} hook {kind}", shq(&bus_dir.to_string_lossy()), shq(cli)
+        )}]}])
+    };
+    Ok(serde_json::json!({
+        "mcpServers": {"agent-bus": {
+            "command": cli, "args": ["mcp"], "trust": true,
+            "timeout": LEAD_TOOL_TIMEOUT_SEC * 1000,
+            "env": {"AGENT_NAME": "lead", "AGENT_BUS_DIR": bus_dir}
+        }},
+        "hooksConfig": {"enabled": true},
+        "hooks": {
+            "BeforeAgent": hook("gemini-lead-busy"),
+            "AfterAgent": hook("gemini-lead-stop")
+        },
+        "security": {"folderTrust": {"enabled": false}}
+    }))
 }
 
 pub(crate) fn worktree(agent: &Agent) -> anyhow::Result<&Path> {
@@ -387,6 +468,74 @@ mod tests {
     use crate::infra::shell::{run, RunOptions};
     use serde_json::{json, Value};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn codex_lead_has_long_tool_timeout_notify_rules_and_root_trust() {
+        let root = Path::new("/it's a root");
+        let bus = root.join(".agent-bus");
+        let cli = "/it's an agent-bus";
+        let prompt = "Lead rules\nwith \"quotes\" and a slash: \\";
+        let overrides = codex_lead_overrides(&bus, cli, "/bin:it's path", root, true, prompt);
+        assert_eq!(
+            overrides,
+            [
+                format!("mcp_servers.agent_bus.command={}", toml_str(cli)),
+                "mcp_servers.agent_bus.args=[\"mcp\"]".into(),
+                format!(
+                    "mcp_servers.agent_bus.env={{AGENT_NAME=\"lead\",AGENT_BUS_DIR={},PATH={}}}",
+                    toml_str(bus.to_str().unwrap()),
+                    toml_str("/bin:it's path")
+                ),
+                "mcp_servers.agent_bus.startup_timeout_sec=30".into(),
+                "mcp_servers.agent_bus.tool_timeout_sec=1800".into(),
+                "mcp_servers.agent_bus.default_tools_approval_mode=\"approve\"".into(),
+                format!(
+                    "notify=[{},\"hook\",\"codex-notify\",\"--agent\",\"lead\"]",
+                    toml_str(cli)
+                ),
+                format!(
+                    "projects={{{}={{trust_level=\"trusted\"}}}}",
+                    toml_str(root.to_str().unwrap())
+                ),
+                format!("developer_instructions={}", toml_str(prompt)),
+            ]
+        );
+        assert!(
+            !codex_lead_overrides(&bus, cli, "/bin", root, false, prompt)
+                .iter()
+                .any(|arg| arg.starts_with("projects="))
+        );
+        assert_eq!(SAFE_CODEX_LEAD_ARGS, "-s workspace-write -a on-request");
+        assert_eq!(SAFE_GEMINI_LEAD_ARGS, "");
+        assert_eq!(BYPASS_GEMINI_LEAD_ARGS, "--yolo");
+    }
+
+    #[test]
+    fn gemini_lead_settings_use_silent_lead_hooks_long_timeout_and_literal_paths() {
+        let bus = Path::new("/it's a bus");
+        let cli = "/it's agent-bus";
+        let hook = |event| {
+            json!([{"hooks": [{"type": "command", "command": format!(
+                "AGENT_BUS_DIR={} {} hook {event}", shq(bus.to_str().unwrap()), shq(cli)
+            )}]}])
+        };
+        assert_eq!(
+            gemini_lead_settings(bus, cli).unwrap(),
+            json!({
+                "mcpServers": {"agent-bus": {"command": cli, "args": ["mcp"], "trust": true,
+                    "timeout": 1800000, "env": {"AGENT_NAME": "lead", "AGENT_BUS_DIR": bus}}},
+                "hooksConfig": {"enabled": true},
+                "hooks": {"BeforeAgent": hook("gemini-lead-busy"), "AfterAgent": hook("gemini-lead-stop")},
+                "security": {"folderTrust": {"enabled": false}}
+            })
+        );
+        for (bus, cli) in [(Path::new("/$bus"), "/cli"), (bus, "/$cli")] {
+            assert!(gemini_lead_settings(bus, cli)
+                .unwrap_err()
+                .to_string()
+                .contains("path containing '$'"));
+        }
+    }
 
     #[test]
     fn generic_script_executes_literal_argv_env_and_substituted_mcp_in_its_worktree() {
