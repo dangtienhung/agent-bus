@@ -1,4 +1,5 @@
 pub mod args;
+pub mod config;
 pub mod down;
 pub mod install_skill;
 pub mod internal;

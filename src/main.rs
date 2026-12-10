@@ -36,6 +36,8 @@ Usage (run inside your project's git repository):
         Show agents and tasks, a compact worker status line, or the last N review decisions (default 10).
   agent-bus view [lead|workers]
         Select and attach to a window (default: workers).
+  agent-bus config check
+        Validate agent-bus.toml and show its configured values without starting a session.
   agent-bus down [--remove-worktrees]
         Close the tmux session (optionally remove worker worktrees and merged branches).
   agent-bus install-skill [--force]
@@ -69,6 +71,7 @@ async fn dispatch(args: &[String]) -> anyhow::Result<()> {
     match cmd {
         Some("up") => commands::up::up(rest),
         Some("run") => commands::run::run(rest),
+        Some("config") => commands::config::config(rest),
         Some("status") if commands::args::flag(rest, "--line") => {
             commands::status::status_line();
             Ok(())
@@ -186,6 +189,7 @@ mod tests {
             "--pr",
             "--run-budget-min",
             "AGENT_BUS_RUN_BUDGET_MIN",
+            "config check",
             "status",
             "--reviews",
             "--progress",

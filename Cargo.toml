@@ -20,6 +20,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "time", "io-std", "io-util", "signal", "sync"] }
 tokio-util = "0.7.20"
+toml = "1.2.3"
 
 [dev-dependencies]
 rmcp = { version = "3.12.1", features = ["client", "transport-child-process"] }
