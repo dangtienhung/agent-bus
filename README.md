@@ -92,15 +92,15 @@ Runs on **macOS and Linux**. On Windows, use **WSL**.
 
 ## Why?
 
-Splitting work across coding agents also creates coordination work: assigning tasks, keeping changes separate and reviewing the result. agent-bus gives Claude that workflow while keeping each worker's terminal visible to you.
+Splitting work across coding agents also creates coordination work: assigning tasks, keeping changes separate and reviewing the result. agent-bus gives the lead agent that workflow while keeping each worker's terminal visible to you.
 
 - **Watch live.** Every agent runs in its own tmux pane.
-- **Every diff reviewed.** Claude reads the changes and runs tests before approving or requesting fixes.
+- **Every diff reviewed.** The lead reads the changes and runs tests before approving or requesting fixes.
 - **Isolated worktrees.** Each worker gets its own checkout and `agent/codex-N`, `agent/claude-N` or `agent/gemini-N` branch.
 - **Change your mind mid-task.** Tell the lead; `amend_task` delivers the update to the running worker.
 - **Local merges by default.** Approved work is merged locally. Unattended runs with `--pr` push a run branch and open a pull request.
 
-Claude handles planning and review; Codex, Claude or Gemini workers write the code.
+The lead (Claude Code by default, or Codex CLI or Gemini CLI) handles planning and review; Codex, Claude or Gemini workers write the code.
 
 ## Quick Start
 
@@ -226,7 +226,7 @@ In the lead pane:
 
 > Add order search to the API and the dashboard. Give one worker the API and its tests, and the other the dashboard and its tests.
 
-Keep Claude's permission prompts and sandbox Codex workers:
+Keep the lead's permission prompts and sandbox Codex workers:
 
 ```bash
 agent-bus up --safe
@@ -238,29 +238,33 @@ Add to a request while a worker is busy by typing into the lead pane:
 
 > Also reject empty order IDs and add a regression test.
 
-The lead sees the addition within about two minutes, when its current `wait_for_tasks` returns. It can amend the running task, include the addition in review feedback, or cancel and re-delegate it.
+The lead sees the addition within about two minutes, when its current `wait_for_tasks` returns (with a Gemini lead, press Esc first; see [Choosing the lead](#choosing-the-lead)). It can amend the running task, include the addition in review feedback, or cancel and re-delegate it.
 
 ## How It Works
 
 ```text
-┌──────────────── tmux: agents-<repo> ────────────────┐
-│ lead (claude)              │ codex-1  (agent/codex-1)│
-│ you type requests here     ├─────────────────────────┤
-│                            │ codex-2  (agent/codex-2)│
-└──────────────┬─────────────┴────────────┬────────────┘
-               │  MCP stdio               │  MCP stdio
-               └────────► agent-bus ◄─────┘
-                    (.agent-bus/bus.db, SQLite)
+tmux session agents-<repo>
+┌─ window `lead` ─────────────────────┐  ┌─ window `workers` (tiled) ─────────┐
+│ lead (claude)                       │  │ codex-1          │ claude-1        │
+│ you type requests here              │  │ agent/codex-1    │ agent/claude-1  │
+│                                     │  ├──────────────────┴─────────────────┤
+│                                     │  │ codex-2  (agent/codex-2)           │
+└──────────────────┬──────────────────┘  └──────────────────┬─────────────────┘
+                   │ MCP stdio     F2 / agent-bus view      │ MCP stdio
+                   └───────────────► agent-bus ◄────────────┘
+                              (.agent-bus/bus.db, SQLite)
 ```
 
-1. **Request.** You type into the lead pane. Claude reads the code, splits the work into independent tasks and calls `delegate_task` with an optional `acceptance` list. Items can be strings or objects `{text, cmd}`; the bus runs each `cmd` during reporting and approval. The lead prompt asks for 3–6 checkable items, including one thing that must NOT happen; workers see them numbered after the brief.
-2. **Delegate.** `delegate_task` selects `agent: "codex"`, `agent: "claude"`, `agent: "gemini"` or a [generic agent](#generic-workers) name from `agent-bus.toml` (defaulting to `roles.implementer`, or Codex when unset), reusing a worker of that kind or opening a new pane in the background `workers` window. Names are `codex-N`, `claude-N`, `gemini-N` or `<name>-N`, with worktrees in `.agent-bus/worktrees/<name>` and branches `agent/<name>`. All kinds share `--max-workers`. The lead keeps its full-width window. Use `up --layout split` for worker panes on the right of the lead instead.
-3. **Work.** The worker calls `get_task`, runs tests once on the clean worktree, makes changes and calls `report_done` with required `verification`: commands run and their last output lines. The configured self-check and acceptance commands must pass or time out before review. `report_blocked` asks the lead a question. `amend_task` updates reach busy Codex workers mid-turn. Busy Claude, Gemini and generic workers are never steered; queued notices are delivered when their turn ends. A worker cannot report done before reading task updates.
-4. **Review.** The bus notifies Claude. Claude calls `get_task_diff`, which repeats the acceptance criteria and warns `Overlap: <path> is also changed by task #N` when two open tasks change the same file. Claude checks each criterion against the diff and verification output, reads files and runs tests in the worktree. Non-trivial diffs get an independent read-only review. Claude either calls `request_changes` (3 rounds max by default) or `approve_task` with an optional `rationale` naming the criteria checked. Every decision is appended to `.agent-bus/logs/reviews.jsonl`; from review round 2, `request_changes` reminds the lead to add a one-line rule to AGENTS.md / CLAUDE.md when the problem is a pattern.
-5. **Check and merge.** `get_task_diff` checks whether the changes still merge cleanly after other tasks have merged. If they conflict, Claude calls `request_changes` with `update_base: true`: the bus moves the worker's changes onto the latest branch, and the worker resolves conflict markers before anything is committed. This uses no review round. On approval, if the branch moved and the change merges cleanly, the bus first moves the worker's changes onto it, so the project check (if configured with `--check`) and acceptance commands run on the result that will be merged; then the changes are committed on the worker branch and merged with `git merge --no-ff` into the branch you started on.
-6. **Report.** Claude sums up the result for you.
+The lead pane is labelled `lead (<kind>)`, e.g. `lead (codex)` with `--lead codex`. With `--layout split`, worker panes sit on the right of the lead in one window instead.
 
-Agents share structured tasks, feedback and messages through the MCP server backed by SQLite. One-line `[agent-bus] ...` notices typed into idle panes wake them up; task updates can also reach busy workers. `wait_for_tasks` warns the lead once when a task exceeds `--task-budget-min`; the lead inspects it with `peek_worker`, then narrows it with `amend_task` or cancels it with `cancel_task`. See [docs/architecture.md](docs/architecture.md) for details.
+1. **Request.** You type into the lead pane. The lead reads the code, splits the work into independent tasks and calls `delegate_task` with an optional `acceptance` list. Items can be strings or objects `{text, cmd}`; the bus runs each `cmd` during reporting and approval. The lead prompt asks for 3–6 checkable items, including one thing that must NOT happen; workers see them numbered after the brief. For large or unfamiliar goals the lead can first delegate `role: "planner"`: the planner investigates read-only and returns an ordered plan through `report_done`, which the lead accepts with `approve_task` without merging anything. `role: "tester"` asks for independent automated tests: the tester changes tests only and reports production bugs instead of fixing them. See [Independent reviews](#independent-reviews) for both roles.
+2. **Delegate.** The worker kind is `agent` (`"codex"`, `"claude"`, `"gemini"` or a [generic agent](#generic-workers) name from `agent-bus.toml`) > the named `worker`'s kind > `roles.<role>` > `roles.implementer` > Codex. `delegate_task` reuses a free worker of that kind (no open task, clean worktree, branch merged) or opens a new pane in the background `workers` window. Names are `codex-N`, `claude-N`, `gemini-N` or `<name>-N`, with worktrees in `.agent-bus/worktrees/<name>` and branches `agent/<name>`. All kinds share `--max-workers`.
+3. **Work.** The worker calls `get_task`, runs tests once on the clean worktree, makes changes and calls `report_done` with required `verification`: commands run and their last output lines. `report_done.outcome` is `completed` (default), `partial` (with `remaining`: what is left and why) or `no_change`. `report_blocked` asks the lead for a decision, with `reason` `question` (default), `environment` or `scope`. The lead sees these stop reasons in its messages, `get_task_diff` and `list_status`. The configured self-check and acceptance commands must pass or time out before review. `amend_task` updates reach busy Codex workers mid-turn. Busy Claude, Gemini and generic workers are never steered; queued notices are delivered when their turn ends. A worker cannot report done before reading task updates.
+4. **Wait.** The lead calls `wait_for_tasks`. It returns when a task is done or blocked, a worker sends a message or stops, nothing is left in flight, or after about 110 seconds, so that what you type reaches the lead. A worker that ends a turn without reporting gets two reminders, then the lead gets `worker_stalled`. A busy worker whose pane has not changed for `AGENT_BUS_WORKER_SILENT_SEC` produces `worker_silent`, and an assigned worker that never calls `get_task` produces `worker_not_started`. The lead inspects a worker with `peek_worker` and relaunches it with `restart_worker`, which keeps its worktree, branch, task and uncommitted changes, in the same pane when it still exists.
+5. **Review.** The lead calls `get_task_diff`, which repeats the acceptance criteria and the stop reason, and warns `Overlap with task #N (<worker>): <files>` when two open tasks change the same file. The lead checks each criterion against the diff and verification output, reads files and runs tests in the worktree. For a non-trivial diff it calls `request_review` for an [independent read-only review](#independent-reviews) by another worker. It then calls `request_changes` (3 rounds max by default) or `approve_task` with an optional `rationale` naming the criteria checked. Every decision is appended to `.agent-bus/logs/reviews.jsonl`; from review round 2, `request_changes` reminds the lead to add a one-line rule to AGENTS.md / CLAUDE.md when the problem is a pattern.
+6. **Check and merge.** `get_task_diff` checks whether the changes still merge cleanly after other tasks have merged. If they conflict, the lead calls `request_changes` with `update_base: true`: the bus moves the worker's changes onto the latest branch, and the worker resolves conflict markers before anything is committed. This uses no review round. On approval, if the branch moved and the change merges cleanly, the bus first moves the worker's changes onto it, so the project check (if configured with `--check`) and acceptance commands run on the result that will be merged; then the changes are committed on the worker branch and merged with `git merge --no-ff` into the branch you started on. The lead then sums up the result for you.
+
+Agents share structured tasks, feedback and messages through the MCP server backed by SQLite. One-line `[agent-bus] ...` notices typed into idle panes wake them up; task updates can also reach busy Codex workers. `wait_for_tasks` warns the lead once when a task exceeds `--task-budget-min`; the lead inspects it with `peek_worker`, then narrows it with `amend_task` or cancels it with `cancel_task`. See [docs/architecture.md](docs/architecture.md) for details.
 
 ### Independent reviews
 
@@ -281,27 +285,6 @@ The reviewer gets a separate worktree detached at an exact snapshot commit, whos
 `report_review` takes `verdict` (`approve` or `request_changes`), `summary`, `findings` and `verification`. Each finding has `severity` (`blocking`, `should_fix` or `nit`) and `issue`, with optional `file`, `line` and `scenario`. It reports the worker's current review task, which ends as `reviewed`; the result is logged to `.agent-bus/logs/reviews.jsonl` and the reviewer returns to its branch at the main repo's HEAD.
 
 `wait_for_tasks` returns on completion. `get_task_diff` on the implementation task shows the latest open review and latest completed findings, flags an older snapshot, and ignores cancelled reviews. The lead verifies each finding and makes the final decision with `request_changes` or `approve_task` on the implementation task. Review tasks reject those tools, `amend_task` and `report_done`; answer a blocked reviewer with `send_message` and its `task_id`, or use `cancel_task`. Cancellation and `stop_worker` also restore the reviewer's worktree.
-
-## Performance
-
-The Rust binary reduces startup time and memory use compared with the last Node.js/TypeScript build.
-
-| Metric | Node.js (TypeScript) | Rust | Change |
-|---|---|---|---|
-| CLI start (`agent-bus --version`) | 161 ms | 3.8 ms | −97.6% (~42× faster) |
-| `claude-busy` hook (runs on every prompt you send) | 166 ms | 5.1 ms | −96.9% (~32×) |
-| `claude-stop` hook (runs every time the lead stops) | 163 ms | 5.2 ms | −96.8% (~31×) |
-| MCP server cold start to `tools/list` reply | 176 ms | 5.6 ms | −96.8% (~31×) |
-| One MCP tool call (`list_status`) | 0.36 ms | 0.16 ms | −56% |
-| MCP server memory, idle (RSS) | 74.2 MiB | 5.8 MiB | −92.2% (~13× less) |
-| MCP server memory after 300 tool calls (RSS) | 79.7 MiB | 6.9 MiB | −91.4% |
-
-- Every agent runs its own `agent-bus mcp` process, so a lead and 3 workers use about 23 MiB for agent-bus instead of about 297 MiB.
-- Hooks fire on every prompt, every lead stop and every Codex turn; each now costs about 5 ms instead of about 165 ms.
-- Tool calls were already under a millisecond; overall agent speed remains set by the models.
-- A single 6.7 MB binary, with no Node.js runtime needed.
-
-*Measured on an Apple M1 Max (64 GB, macOS) with Node.js 25.6.1 against the last TypeScript build, both builds on the same copy of a real `bus.db`; medians of 40 runs per command (12 for MCP cold start, 300 for `list_status`); RSS from `ps`.*
 
 ## Permissions
 
