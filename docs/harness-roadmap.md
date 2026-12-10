@@ -69,17 +69,17 @@ Implemented in Unreleased:
   `report_review` stores structured findings, logs verdict/counts and restores the reviewer's branch.
   `get_task_diff` shows the latest open/completed reviews and stale-snapshot notes; the lead verifies
   findings and makes the final decision on the implementation task.
+- A generic worker adapter adds an MCP-capable interactive CLI from `agent-bus.toml` without Rust code:
+  `[agents.<name>]` with `adapter = "generic"`, a `command` argv, optional `env` and an optional
+  `mcp_config` table written as JSON to `run/<worker>-mcp.json`, with `{cli}`, `{agent}`, `{bus_dir}`,
+  `{worktree}`, `{mcp_config}`, `{prompt}`, `{rules}`, `{hook_stop}` and `{hook_busy}` placeholders.
+  Turn end comes from `agent-bus hook worker-stop` (`turn_end = "hook"`) or from a pane unchanged for
+  `idle_after_sec` (`turn_end = "idle"`, the default). Generic workers are named `<name>-N`, accepted by
+  `delegate_task.agent`, `request_review.agent` and `roles.*`, and never steered. Codex, Claude and Gemini
+  stay built-in adapters.
 
 Remaining:
 
-- A generic, configurable worker adapter, so a new agent CLI can be added from `agent-bus.toml`
-  without Rust code: e.g. `[agents.<name>]` with `adapter = "generic"`, the launch command and
-  arguments, how the MCP server is supplied (config file path/format, env var or CLI flag, with
-  `{cli}`, `{agent}`, `{bus_dir}`, `{worktree}` placeholders), how the initial prompt and worker
-  rules are passed, and how turn end is detected (a hook command calling `agent-bus hook worker-stop`,
-  or a fallback that treats an unchanged pane as idle). Codex, Claude and Gemini stay built-in
-  adapters; candidates for the generic one include opencode and cursor-agent. An agent qualifies
-  only if it supports MCP tools and runs interactively in a terminal.
 - Allow a lead other than Claude Code (today the lead relies on Claude's Stop/UserPromptSubmit hooks and --append-system-prompt).
 
 ## Phase 3: measurement

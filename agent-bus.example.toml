@@ -11,7 +11,7 @@ layout = "background"   # background | split
 safe = false            # true enables permission prompts and worker sandboxing
 
 [roles]
-implementer = "codex"    # codex | claude | gemini, for normal tasks
+implementer = "codex"    # codex | claude | gemini | a generic agent name, for normal tasks
 reviewer = "claude"      # codex | claude | gemini, for review tasks
 # planner = "gemini"    # Read-only planning; defaults to implementer when unset
 # tester = "codex"      # Tests only; defaults to implementer when unset
@@ -28,3 +28,16 @@ bin = "claude"
 # [agents.gemini]
 # bin = "gemini"
 # args = "--yolo" # Safe-mode default: --approval-mode auto_edit
+
+# A generic worker adds another MCP-capable interactive CLI without Rust code.
+# Illustrative only: check the CLI's own docs for its MCP config format and its
+# initial-prompt flag. Placeholders: {cli} {agent} {bus_dir} {worktree}
+# {mcp_config} {prompt} {rules} {hook_stop} {hook_busy}.
+# [agents.opencode]
+# adapter = "generic"
+# command = ["opencode", "--prompt", "{prompt}"]  # argv; {prompt} exactly once
+# env = { OPENCODE_CONFIG = "{mcp_config}" }      # exported before launch
+# turn_end = "idle"                               # idle (default) | hook
+# idle_after_sec = 30                             # idle mode only; 1..=3600
+# [agents.opencode.mcp_config]                    # written as JSON to run/<worker>-mcp.json
+# mcp.agent-bus = { type = "local", command = ["{cli}", "mcp"], environment = { AGENT_NAME = "{agent}", AGENT_BUS_DIR = "{bus_dir}" } }
