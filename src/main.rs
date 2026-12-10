@@ -39,13 +39,15 @@ Usage (run inside your project's git repository):
         Select and attach to a window (default: workers).
   agent-bus config check
         Validate agent-bus.toml and show its configured values without starting a session.
-  agent-bus down [--remove-worktrees]
-        Close the tmux session (optionally remove worker worktrees and merged branches).
+  agent-bus down [--remove-worktrees | --keep-worktrees]
+        Close the session and remove clean, merged worker worktrees without open tasks.
+        --remove-worktrees: remove all worker worktrees; --keep-worktrees: keep all.
   agent-bus install-skill [--force]
         Install the bundled worker-codex skill for Claude Code; --force replaces an existing install.
   agent-bus --version
 
 Environment (read by `up` and `run`):
+  AGENT_BUS_KEEP_WORKTREES=1  keep worker worktrees and build caches after approval and shutdown
   AGENT_BUS_SAFE_MODE=1     same as --safe
   AGENT_BUS_LAYOUT          background (default) or split; same as --layout
   AGENT_BUS_LEAD            claude (default), codex or gemini; same as --lead

@@ -22,6 +22,7 @@ pub struct SessionConfig {
     pub run_budget_min: Option<u64>,
     pub layout: Option<String>,
     pub safe: Option<bool>,
+    pub keep_worktrees: Option<bool>,
     pub lead: Option<String>,
 }
 
@@ -350,6 +351,10 @@ impl ProjectConfig {
             ),
             ("layout", self.session.layout.clone()),
             (
+                "keep_worktrees",
+                self.session.keep_worktrees.map(|keep| keep.to_string()),
+            ),
+            (
                 "permission_mode",
                 self.session
                     .safe
@@ -595,7 +600,7 @@ env = { CONFIG = "{mcp_config}" }
 
     #[test]
     fn partial_configs_preserve_zero_false_and_empty_overrides() {
-        let root = fixture("[session]\ntask_budget_min = 0\nrun_budget_min = 0\nsafe = true\nlayout = 'split'\ncheck = ''\n[roles]\nimplementer = 'claude'\nreviewer = 'codex'\n[agents.claude]\nargs = ''\n");
+        let root = fixture("[session]\ntask_budget_min = 0\nrun_budget_min = 0\nsafe = true\nkeep_worktrees = false\nlayout = 'split'\ncheck = ''\n[roles]\nimplementer = 'claude'\nreviewer = 'codex'\n[agents.claude]\nargs = ''\n");
         let config = load(root.path()).unwrap().unwrap();
         assert_eq!(
             config.meta_pairs(),
@@ -604,6 +609,7 @@ env = { CONFIG = "{mcp_config}" }
                 ("task_budget_min", "0"),
                 ("run_budget_min", "0"),
                 ("layout", "split"),
+                ("keep_worktrees", "false"),
                 ("permission_mode", "safe"),
                 ("claude_worker_args", ""),
                 ("role_implementer", "claude"),
@@ -627,6 +633,7 @@ env = { CONFIG = "{mcp_config}" }
             ("[session]\nrun_budget_min = 1.5", "run_budget_min"),
             ("[session]\ncheck = false", "check"),
             ("[session]\nsafe = 'false'", "safe"),
+            ("[session]\nkeep_worktrees = 'true'", "keep_worktrees"),
             ("[roles]\nimplementer = 1", "implementer"),
             ("[agents.claude]\nargs = []", "args"),
         ] {

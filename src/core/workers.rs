@@ -93,6 +93,15 @@ pub fn select_worker(
         if AgentKind::parse(agent.kind.as_deref().unwrap_or("codex")).is_err() {
             adapters::generic_agent(&c.db(), &agent)?;
         }
+        if revivable(&agent) {
+            anyhow::ensure!(
+                active_workers()?.len() < c.max_workers as usize,
+                "All {} workers are busy. Wait (wait_for_tasks) or stop a worker.",
+                c.max_workers
+            );
+            let base = revive_worktree(c, &agent)?;
+            return Ok((agent.name, base, " (restarted worker)"));
+        }
         let reuse = reusable(&agent);
         if !reuse.ok {
             anyhow::bail!(
@@ -138,7 +147,7 @@ pub fn select_worker(
             .into_iter()
             .find(|a| Some(a.name.as_str()) != excluded && kind.matches(a) && revivable(a))
         {
-            let base = refresh_worktree(&agent)?;
+            let base = revive_worktree(c, &agent)?;
             (agent.name, base, " (restarted worker)")
         } else {
             let (agent, base) = prepare_worker(kind)?;
@@ -149,7 +158,10 @@ pub fn select_worker(
 }
 
 pub fn prepare_worker(kind: &AgentKind) -> anyhow::Result<(Agent, String)> {
-    let c = ctx()?;
+    prepare_worker_at(ctx()?, kind)
+}
+
+fn prepare_worker_at(c: &Ctx, kind: &AgentKind) -> anyhow::Result<(Agent, String)> {
     let name = next_name(c, kind)?;
     let branch = branch_for(&name);
     let dir = paths(&c.dir).worktrees.join(&name);
@@ -279,23 +291,63 @@ pub fn restart_worker(name: &str, codex_args: Option<&str>) -> anyhow::Result<St
     ))
 }
 
-/// Stopped workers may be refreshed only when no work would be lost.
+/// Check all tasks, including ownership left over from older sessions.
+fn holds_open_task(db: &db::Db, a: &Agent) -> anyhow::Result<bool> {
+    Ok(db::list_tasks(
+        db,
+        &db::TaskQuery {
+            statuses: OPEN_TASK_STATUSES,
+            ..Default::default()
+        },
+    )?
+    .iter()
+    .any(|task| task.worker == a.name || a.current_task == Some(task.id)))
+}
+
+fn revivable_at(c: &Ctx, a: &Agent) -> anyhow::Result<bool> {
+    if a.role != "worker" || a.status != AgentStatus::Stopped || holds_open_task(&c.db(), a)? {
+        return Ok(false);
+    }
+    let dir = worktree(a)?;
+    let branch = a.branch.as_deref().unwrap_or_default();
+    if !dir.try_exists()? && !git::branch_exists(&c.root, branch) {
+        return Ok(dir == paths(&c.dir).worktrees.join(&a.name) && branch == branch_for(&a.name));
+    }
+    require_worker_branch(a)?;
+    Ok(git::is_clean(dir)? && git::is_merged_into_head(&c.root, branch))
+}
+
+/// Stopped workers may be refreshed or recreated only when no work would be lost.
 pub fn revivable(a: &Agent) -> bool {
     let check = || -> anyhow::Result<bool> {
-        if a.role != "worker" || a.status != AgentStatus::Stopped || !worktree(a)?.is_dir() {
+        if a.role != "worker" || a.status != AgentStatus::Stopped {
             return Ok(false);
         }
-        require_worker_branch(a)?;
-        let c = ctx()?;
-        if let Some(id) = a.current_task {
-            if db::get_task(&c.db(), id)?.is_some_and(|t| OPEN_TASK_STATUSES.contains(&t.status)) {
-                return Ok(false);
-            }
+        if worktree(a)?.is_dir() {
+            require_worker_branch(a)?;
         }
-        Ok(git::is_clean(worktree(a)?)?
-            && git::is_merged_into_head(&c.root, a.branch.as_deref().unwrap_or_default()))
+        revivable_at(ctx()?, a)
     };
     check().unwrap_or(false)
+}
+
+fn revive_worktree(c: &Ctx, a: &Agent) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        revivable_at(c, a)?,
+        "Worker {} cannot be revived safely.",
+        a.name
+    );
+    let base = git::head(&c.root)?;
+    let dir = worktree(a)?;
+    if dir.try_exists()? {
+        git::reset_to(dir, &base)?;
+    } else {
+        fs::create_dir_all(paths(&c.dir).worktrees)?;
+        git::add_worktree(&c.root, dir, &branch_for(&a.name), &base)?;
+        c.db().execute("UPDATE agents SET worktree = ?, branch = ?, pane_id = NULL, current_task = NULL, updated_at = datetime('now') WHERE name = ?",
+            params![dir.to_string_lossy(), branch_for(&a.name), a.name])?;
+    }
+    Ok(base)
 }
 
 /// Keep useful final lines without blank terminal padding or oversized output.
@@ -697,16 +749,121 @@ pub fn report_worker_stopped(name: &str) -> anyhow::Result<bool> {
 }
 
 pub fn stop_worker(name: &str, remove_wt: bool) -> anyhow::Result<String> {
-    let c = ctx()?;
+    stop_worker_at(ctx()?, name, remove_wt, false, git::remove_worktree)
+}
+
+/// Cleanup errors are notes: approval has already succeeded.
+pub fn approval_cleanup_note(task: &db::Task, merged: bool) -> String {
+    let cleanup = || -> anyhow::Result<String> {
+        let c = ctx()?;
+        if !merged || db::get_meta(&c.db(), "keep_worktrees")?.as_deref() == Some("true") {
+            return Ok(String::new());
+        }
+        let reviewers = {
+            let db = c.db();
+            let reviews = db::task_reviews(&db, task.id)?;
+            let all = db::list_tasks(&db, &db::TaskQuery::default())?;
+            db::list_agents(&db)?
+                .into_iter()
+                .filter(|a| {
+                    a.role == "worker"
+                        && a.status == AgentStatus::Idle
+                        && all
+                            .iter()
+                            .filter(|t| t.worker == a.name)
+                            .max_by_key(|t| t.id)
+                            .is_some_and(|last| reviews.iter().any(|r| r.id == last.id))
+                })
+                .map(|a| a.name)
+                .collect::<Vec<_>>()
+        };
+        let mut notes = String::new();
+        for name in std::iter::once(task.worker.clone()).chain(reviewers) {
+            let note = match cleanup_worker(&name, merged) {
+                Ok(note) => note,
+                Err(error) => format!("Could not clean up worker {name}: {error}."),
+            };
+            notes.push_str(&format!("\n{note}"));
+        }
+        Ok(notes)
+    };
+    cleanup().unwrap_or_else(|error| {
+        format!("\nApproval succeeded, but worker cleanup failed: {error}.")
+    })
+}
+
+/// Automatic cleanup is deliberately stricter than the explicit force-removal tool.
+pub fn cleanup_worker(name: &str, merged: bool) -> anyhow::Result<String> {
+    cleanup_worker_at(ctx()?, name, merged)
+}
+
+fn cleanup_worker_at(c: &Ctx, name: &str, merged: bool) -> anyhow::Result<String> {
+    anyhow::ensure!(merged, "approval did not merge the worker's branch");
+    stop_worker_at(c, name, true, true, git::remove_worktree)
+}
+
+fn require_safe_cleanup(c: &Ctx, db: &db::Db, a: &Agent) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        db::get_meta(db, "keep_worktrees")?.as_deref() != Some("true"),
+        "keep_worktrees is enabled"
+    );
+    anyhow::ensure!(!holds_open_task(db, a)?, "it holds an open task");
+    require_managed_worktree(c, a)?;
+    require_worker_branch(a)?;
+    anyhow::ensure!(
+        git::is_clean(worktree(a)?)?,
+        "its worktree has uncommitted changes"
+    );
+    anyhow::ensure!(
+        git::is_merged_into_head(&c.root, a.branch.as_deref().unwrap_or_default()),
+        "its branch has unmerged commits"
+    );
+    Ok(())
+}
+
+fn require_managed_worktree(c: &Ctx, a: &Agent) -> anyhow::Result<()> {
+    let managed = paths(&c.dir).worktrees.canonicalize()?;
+    let dir = worktree(a)?.canonicalize()?;
+    anyhow::ensure!(
+        dir != c.root.canonicalize()?
+            && dir == managed.join(&a.name)
+            && a.branch.as_deref() == Some(branch_for(&a.name).as_str()),
+        "its worktree is outside .agent-bus/worktrees or does not match its worker branch"
+    );
+    Ok(())
+}
+
+fn stop_worker_at(
+    c: &Ctx,
+    name: &str,
+    remove_wt: bool,
+    automatic: bool,
+    remove: impl FnOnce(&Path, &Path),
+) -> anyhow::Result<String> {
     let connection = c.db();
     let db = Transaction::new_unchecked(&connection, TransactionBehavior::Immediate)?;
     let a = db::get_agent(&db, name)?
         .filter(|a| a.role == "worker")
         .ok_or_else(|| anyhow::anyhow!("No worker named '{name}'."))?;
+    if remove_wt && !automatic && worktree(&a)?.exists() {
+        require_managed_worktree(c, &a)?;
+    }
+    if automatic {
+        require_safe_cleanup(c, &db, &a)?;
+    }
     if let Some(pane) = a.pane_id.as_deref().filter(|p| !p.is_empty()) {
         if c.tmux.pane_alive(Some(pane)) {
-            c.tmux.run(&["kill-pane", "-t", pane]);
+            let killed = c.tmux.run(&["kill-pane", "-t", pane]);
+            anyhow::ensure!(
+                !automatic || killed.ok,
+                "could not close the worker's pane: {}",
+                killed.stderr.trim()
+            );
         }
+    }
+    if automatic {
+        // The worker cannot write between this last check and worktree removal.
+        require_safe_cleanup(c, &db, &a)?;
     }
     db::set_agent_status(&db, name, AgentStatus::Stopped)?;
     let mut note = format!("Stopped {name}.");
@@ -734,18 +891,34 @@ pub fn stop_worker(name: &str, remove_wt: bool) -> anyhow::Result<String> {
     }
     db::set_current_task(&db, name, None)?;
     db.commit()?;
+    drop(connection);
+    // Removing ignored build output can take minutes; release the write lock first.
     if let Some(wt) = a
         .worktree
         .as_deref()
         .filter(|wt| remove_wt && !wt.is_empty())
     {
-        git::remove_worktree(&c.root, Path::new(wt));
+        remove(&c.root, Path::new(wt));
         let branch = a.branch.as_deref().unwrap_or_default();
         note.push_str(&if git::delete_merged_branch(&c.root, branch) {
             format!(" Removed its worktree and branch {branch}.")
         } else {
             format!(" Removed its worktree; kept branch {branch} because it has unmerged commits.")
         });
+    }
+    if automatic {
+        anyhow::ensure!(
+            !worktree(&a)?.try_exists()?,
+            "git could not remove the worktree"
+        );
+        anyhow::ensure!(
+            !git::branch_exists(&c.root, a.branch.as_deref().unwrap_or_default()),
+            "git could not remove the merged branch"
+        );
+        return Ok(format!(
+            "Removed worker {name}'s worktree and branch {}.",
+            a.branch.as_deref().unwrap_or_default()
+        ));
     }
     Ok(note)
 }
@@ -754,6 +927,221 @@ pub fn stop_worker(name: &str, remove_wt: bool) -> anyhow::Result<String> {
 mod tests {
     use super::*;
     use crate::core::db::AgentStatus;
+
+    fn cleanup_fixture() -> (tempfile::TempDir, Ctx, Agent) {
+        use crate::infra::shell::{must, RunOptions};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["commit", "--allow-empty", "-qm", "Initial"],
+        ] {
+            must(
+                "git",
+                &args,
+                &RunOptions {
+                    cwd: Some(&root),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let bus = root.join(".agent-bus");
+        fs::create_dir(&bus).unwrap();
+        let db = db::open_db(&bus).unwrap();
+        db::set_meta(&db, "root", root.to_str().unwrap()).unwrap();
+        db::set_meta(&db, "main_branch", "main").unwrap();
+        drop(db);
+        let c = crate::core::context::load_context(bus).unwrap();
+        let (agent, _) = prepare_worker_at(&c, &AgentKind::Codex).unwrap();
+        (tmp, c, agent)
+    }
+
+    #[test]
+    fn cleanup_removes_clean_merged_worktree_and_branch_and_revives_same_name() {
+        let (_tmp, c, a) = cleanup_fixture();
+        fs::write(worktree(&a).unwrap().join(".gitignore"), "target/\n").unwrap();
+        git::commit_all(worktree(&a).unwrap(), "Ignore build output").unwrap();
+        assert!(git::merge_branch(&c.root, "agent/codex-1", "Merge worker").ok);
+        fs::create_dir(worktree(&a).unwrap().join("target")).unwrap();
+        fs::write(worktree(&a).unwrap().join("target/cache"), "build output").unwrap();
+        assert_eq!(
+            cleanup_worker_at(&c, &a.name, true).unwrap(),
+            "Removed worker codex-1's worktree and branch agent/codex-1."
+        );
+        assert!(!worktree(&a).unwrap().exists());
+        assert!(!git::branch_exists(&c.root, "agent/codex-1"));
+        let stopped = db::get_agent(&c.db(), &a.name).unwrap().unwrap();
+        assert!(revivable_at(&c, &stopped).unwrap());
+        let base = revive_worktree(&c, &stopped).unwrap();
+        let revived = db::get_agent(&c.db(), &a.name).unwrap().unwrap();
+        assert_eq!(revived.name, "codex-1");
+        assert_eq!(revived.kind, Some("codex".into()));
+        assert_eq!(revived.branch, a.branch);
+        assert_eq!(git::head(worktree(&revived).unwrap()).unwrap(), base);
+        assert_eq!(
+            git::current_branch(worktree(&revived).unwrap()).as_deref(),
+            Some("agent/codex-1")
+        );
+        assert_eq!(db::list_agents(&c.db()).unwrap().len(), 1);
+        assert!(!git::branch_exists(&c.root, "agent/codex-2"));
+    }
+
+    #[test]
+    fn cleanup_commits_before_removing_the_directory() {
+        for automatic in [false, true] {
+            let (_tmp, c, a) = cleanup_fixture();
+            let removed = std::cell::Cell::new(false);
+            stop_worker_at(&c, &a.name, true, automatic, |root, dir| {
+                assert!(
+                    dir.is_dir(),
+                    "the directory still exists when removal begins"
+                );
+                let mut writer = db::open_db(&c.dir).unwrap();
+                writer.busy_timeout(Duration::ZERO).unwrap();
+                let tx = writer
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                assert_eq!(
+                    db::get_agent(&tx, &a.name).unwrap().unwrap().status,
+                    AgentStatus::Stopped
+                );
+                db::set_meta(&tx, "concurrent_write", "succeeded").unwrap();
+                tx.commit().unwrap();
+                // Also verify the in-process connection mutex was released.
+                assert_eq!(
+                    db::get_meta(&c.db(), "concurrent_write")
+                        .unwrap()
+                        .as_deref(),
+                    Some("succeeded")
+                );
+                removed.set(true);
+                git::remove_worktree(root, dir);
+            })
+            .unwrap();
+            assert!(removed.get());
+            assert!(!worktree(&a).unwrap().exists());
+            assert!(!git::branch_exists(&c.root, "agent/codex-1"));
+        }
+    }
+
+    #[test]
+    fn cleanup_accepts_symlinked_bus_and_worktrees_directories() {
+        use std::os::unix::fs::symlink;
+        for link_bus in [false, true] {
+            for automatic in [false, true] {
+                let (_tmp, c, a) = cleanup_fixture();
+                let bus = c.dir.clone();
+                let source = if link_bus {
+                    bus.clone()
+                } else {
+                    paths(&bus).worktrees
+                };
+                let target = c.root.join("cache");
+                drop(c);
+                fs::rename(&source, &target).unwrap();
+                symlink(&target, &source).unwrap();
+                let c = crate::core::context::load_context(bus).unwrap();
+                let note =
+                    stop_worker_at(&c, &a.name, true, automatic, git::remove_worktree).unwrap();
+                assert!(note.contains("worktree and branch agent/codex-1."));
+                assert!(!worktree(&a).unwrap().exists());
+                assert!(!git::branch_exists(&c.root, "agent/codex-1"));
+                assert!(
+                    source.is_symlink(),
+                    "the managed directory symlink is preserved"
+                );
+                assert!(target.is_dir());
+            }
+        }
+    }
+
+    #[test]
+    fn cleanup_refuses_dirty_unmerged_open_detached_opted_out_and_unmerged_approval() {
+        for reason in [
+            "dirty",
+            "unmerged",
+            "open task",
+            "detached",
+            "keep_worktrees",
+            "merge=false",
+        ] {
+            let (_tmp, c, a) = cleanup_fixture();
+            match reason {
+                "dirty" => fs::write(worktree(&a).unwrap().join("untracked"), "keep me").unwrap(),
+                "unmerged" => {
+                    fs::write(worktree(&a).unwrap().join("committed"), "keep me").unwrap();
+                    git::commit_all(worktree(&a).unwrap(), "Unmerged work").unwrap();
+                }
+                "open task" => {
+                    // Check task ownership even when current_task is NULL.
+                    db::create_task(
+                        &c.db(),
+                        &db::NewTask {
+                            title: "Open",
+                            brief: "Keep",
+                            acceptance: None,
+                            worker: &a.name,
+                            base: "HEAD",
+                        },
+                    )
+                    .unwrap();
+                }
+                "detached" => git::checkout(worktree(&a).unwrap(), "HEAD", true).unwrap(),
+                "keep_worktrees" => db::set_meta(&c.db(), "keep_worktrees", "true").unwrap(),
+                _ => {}
+            }
+            assert!(
+                cleanup_worker_at(&c, &a.name, reason != "merge=false").is_err(),
+                "{reason}"
+            );
+            assert!(worktree(&a).unwrap().exists(), "{reason}");
+            assert!(git::branch_exists(&c.root, "agent/codex-1"), "{reason}");
+            assert_eq!(
+                db::get_agent(&c.db(), &a.name).unwrap().unwrap().status,
+                AgentStatus::Busy
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_never_removes_main_external_or_symlinked_worktrees() {
+        use std::os::unix::fs::symlink;
+        for external in [false, true] {
+            let (_tmp, c, mut a) = cleanup_fixture();
+            let original = worktree(&a).unwrap().to_owned();
+            if external {
+                let other = c.root.join("outside");
+                git::add_worktree(&c.root, &other, "agent/other", "HEAD").unwrap();
+                a.worktree = Some(other.to_string_lossy().into_owned());
+            } else {
+                a.worktree = Some(c.root.to_string_lossy().into_owned());
+            }
+            c.db()
+                .execute(
+                    "UPDATE agents SET worktree = ? WHERE name = ?",
+                    params![a.worktree, a.name],
+                )
+                .unwrap();
+            assert!(cleanup_worker_at(&c, &a.name, true).is_err());
+            assert!(worktree(&a).unwrap().exists());
+            assert!(c.root.join(".git").exists());
+            assert!(original.exists());
+            // A symlink inside the managed directory must not bypass the boundary.
+            fs::rename(&original, c.root.join("moved-worker")).unwrap();
+            symlink(c.root.join("moved-worker"), &original).unwrap();
+            c.db()
+                .execute(
+                    "UPDATE agents SET worktree = ? WHERE name = ?",
+                    params![original.to_string_lossy(), a.name],
+                )
+                .unwrap();
+            assert!(cleanup_worker_at(&c, &a.name, true).is_err());
+            assert!(c.root.join("moved-worker").exists());
+        }
+    }
 
     #[test]
     fn idle_generic_sweep_handles_no_task_and_finished_tasks_without_reminders() {

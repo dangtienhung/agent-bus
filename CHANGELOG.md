@@ -23,6 +23,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Merged approvals, accepted plans and `down` now remove worker worktrees and merged branches when clean and free of open tasks; approval also cleans up idle reviewers. Freed worker names are reused. Set `[session] keep_worktrees = true`, `AGENT_BUS_KEEP_WORKTREES=1` or `down --keep-worktrees` to keep build caches; `down --remove-worktrees` still forces removal.
+
 - `request_changes` with `update_base: true` no longer uses a review round and is allowed after the `max_rounds` limit: moving the work onto a main branch that moved is not review feedback. `get_task` shows such feedback as "Feedback from the lead" when the task has no review round yet.
 - `approve_task` moves the worker's changes onto the main branch first when it moved and the change merges cleanly (git ≥ 2.38), so the project check and acceptance commands run on the tree that is merged. Two tasks that pass alone but break together are no longer merged. A failed check then leaves the worktree on the new base; if the main branch moves again while the checks run, nothing is committed.
 

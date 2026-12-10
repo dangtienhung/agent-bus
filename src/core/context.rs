@@ -43,7 +43,7 @@ pub fn ctx() -> anyhow::Result<&'static Ctx> {
     Ok(CACHED.get().expect("context was initialized"))
 }
 
-fn load_context(dir: PathBuf) -> anyhow::Result<Ctx> {
+pub(crate) fn load_context(dir: PathBuf) -> anyhow::Result<Ctx> {
     let db = db::open_db(&dir)?;
     let context = Ctx {
         tmux: Tmux::new(

@@ -802,6 +802,7 @@ impl BusServer {
                     note.push_str(&format!("\nPlan accepted, but writing the review decision log failed: {error}."));
                 }
                 note.push_str(&plan.partial_approval_note());
+                note.push_str(&crate::core::workers::approval_cleanup_note(&plan, a.merge));
                 return Ok(text(note));
             }
             if a.merge {
@@ -1009,6 +1010,7 @@ impl BusServer {
                 set_current_task(&db, &t.worker, None)?;
             }
             note.push_str(&t.partial_approval_note());
+            note.push_str(&crate::core::workers::approval_cleanup_note(&t, a.merge && status == TaskStatus::Merged));
             Ok(text(format!(
                 "Task #{} → {}. {}",
                 t.id,
