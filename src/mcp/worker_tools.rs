@@ -105,6 +105,30 @@ impl BusServer {
                     checked = format!("Bus check `{}` passed in {} s.", c.check_cmd, start.elapsed().as_secs());
                 }
             }
+            {
+                use crate::core::acceptance::{self, Failure};
+                let criteria = acceptance::parse(t.acceptance.as_deref())?;
+                if criteria.iter().any(|criterion| matches!(criterion, Criterion::Command { cmd: Some(_), .. })) {
+                    let worker = get_agent(&c.db(), &self.me)?
+                        .ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", self.me))?;
+                    let worktree = worker.worktree.as_deref().filter(|dir| !dir.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", self.me))?;
+                    let note = match acceptance::run(&criteria, ShellOptions {
+                        cwd: Path::new(worktree),
+                        env: vec![("PATH".into(), c.path_env.clone())],
+                        timeout_ms: c.check_timeout_sec.min(270) * 1000,
+                        cancel: Some(call.ct.clone()),
+                        keep_chars: CHECK_OUTPUT_CHARS,
+                    }).await {
+                        Ok(note) => note,
+                        Err(Failure::TimedOut(note)) => format!("{note}\nAcceptance commands run again at approve_task."),
+                        Err(Failure::Failed(detail)) => return Ok(fail(format!("Not reported: {detail}\nThe task was not marked done.\n\nFix it and call report_done again."))),
+                        Err(Failure::Cancelled) => return Ok(fail("report_done was cancelled while the acceptance commands were running. The task was not marked done.")),
+                    };
+                    if !checked.is_empty() { checked.push(' '); }
+                    checked.push_str(&note);
+                }
+            }
             let mut summary = format!("{}\n\n## Verification\n{}", a.summary, a.verification);
             if !checked.is_empty() { summary.push_str(&format!("\n\n{checked}")); }
             {
