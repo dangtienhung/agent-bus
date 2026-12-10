@@ -39,6 +39,8 @@ struct SessionSettings {
     gemini_worker_args: String,
     role_implementer: String,
     role_reviewer: String,
+    role_planner: String,
+    role_tester: String,
 }
 
 fn session_settings(
@@ -158,11 +160,13 @@ fn session_settings(
             .clone()
             .unwrap_or_else(|| "codex".into()),
         role_reviewer: file.roles.reviewer.clone().unwrap_or_default(),
+        role_planner: file.roles.planner.clone().unwrap_or_default(),
+        role_tester: file.roles.tester.clone().unwrap_or_default(),
     })
 }
 
 impl SessionSettings {
-    fn meta_pairs(&self) -> [(&'static str, String); 14] {
+    fn meta_pairs(&self) -> [(&'static str, String); 16] {
         [
             ("layout", self.layout.clone()),
             ("max_workers", self.max_workers.to_string()),
@@ -181,6 +185,8 @@ impl SessionSettings {
             ("claude_worker_args", self.claude_worker_args.clone()),
             ("role_implementer", self.role_implementer.clone()),
             ("role_reviewer", self.role_reviewer.clone()),
+            ("role_planner", self.role_planner.clone()),
+            ("role_tester", self.role_tester.clone()),
         ]
     }
 }
@@ -809,6 +815,8 @@ mod tests {
             claude_worker_args: BYPASS_CLAUDE_ARGS.into(),
             role_implementer: "codex".into(),
             role_reviewer: "".into(),
+            role_planner: "".into(),
+            role_tester: "".into(),
         };
         assert_eq!(session_settings(&[], &|_| None, None).unwrap(), expected);
         let file: ProjectConfig = toml::from_str(
@@ -957,7 +965,7 @@ reviewer = "codex"
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(dir.path()).unwrap();
         let file: ProjectConfig = toml::from_str(
-            "[roles]\nimplementer='claude'\nreviewer='codex'\n[agents.claude]\nargs=''\n[agents.gemini]\nbin='custom-gemini'\nargs=''\n",
+            "[roles]\nimplementer='claude'\nreviewer='codex'\nplanner='gemini'\ntester='claude'\n[agents.claude]\nargs=''\n[agents.gemini]\nbin='custom-gemini'\nargs=''\n",
         )
         .unwrap();
         for (key, value) in session_settings(&[], &|_| None, Some(&file))
@@ -970,12 +978,22 @@ reviewer = "codex"
             get_meta(&db, "claude_worker_args").unwrap().as_deref(),
             Some("")
         );
+        assert_eq!(
+            get_meta(&db, "role_planner").unwrap().as_deref(),
+            Some("gemini")
+        );
+        assert_eq!(
+            get_meta(&db, "role_tester").unwrap().as_deref(),
+            Some("claude")
+        );
         for (key, value) in session_settings(&[], &|_| None, None).unwrap().meta_pairs() {
             set_meta(&db, key, &value).unwrap();
         }
         for (key, value) in [
             ("role_implementer", "codex"),
             ("role_reviewer", ""),
+            ("role_planner", ""),
+            ("role_tester", ""),
             ("claude_worker_args", BYPASS_CLAUDE_ARGS),
             ("gemini_worker_args", BYPASS_GEMINI_WORKER_ARGS),
             ("gemini_bin", "gemini"),

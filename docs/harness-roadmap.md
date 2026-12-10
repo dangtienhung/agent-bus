@@ -52,6 +52,9 @@ Implemented in Unreleased:
   (`codex`, `claude` or `gemini`, defaulting to `roles.implementer` or Codex when unset), with per-kind names `codex-N` / `claude-N` / `gemini-N` and a shared worker
   limit. `restart_worker` keeps the kind. Claude launches use `claude_bin` and `claude_worker_args`;
   busy Claude and Gemini workers are never steered and receive queued notices through their turn-end hook. Gemini launches use `gemini_bin`, `gemini_worker_args` and a generated system-settings file for MCP and BeforeAgent/AfterAgent hooks.
+- `delegate_task.role` supports implementer, planner and tester, configured with `roles.planner` /
+  `roles.tester` and implementer fallback. Planners investigate read-only snapshots and return plans through
+  `report_done`; approval accepts without merging. Testers write tests only and follow the normal merge lifecycle.
 - Acceptance criteria can mix strings and `{text, cmd}` objects. Commands run in the worker's
   worktree at reporting and approval; `skip_check` at approval skips them along with the project check.
 - `up` and `run` load `agent-bus.toml` from the git root with CLI > environment > file > default
@@ -78,7 +81,6 @@ Remaining:
   adapters; candidates for the generic one include opencode and cursor-agent. An agent qualifies
   only if it supports MCP tools and runs interactively in a terminal.
 - Allow a lead other than Claude Code (today the lead relies on Claude's Stop/UserPromptSubmit hooks and --append-system-prompt).
-- Add planning/testing role selection.
 
 ## Phase 3: measurement
 

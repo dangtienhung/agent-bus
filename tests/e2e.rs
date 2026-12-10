@@ -1946,6 +1946,146 @@ async fn review_scenario(h: &Harness) {
     out = call_err!(same_kind, "report_review", {"verdict":"approve","summary":"A retry must not reset a branch.","findings":[],"verification":"already reported"});
     has!(out, "no current review task");
     assert_eq!(h.git(&["rev-parse", "agent/codex-2"]), implementation_head);
+    step("Planner snapshots and approval without merging; tester normal check and merge");
+    out = call_err!(lead, "delegate_task", {"role":"invalid","title":"Invalid role","brief":"Refuse an unknown worker role before assigning any task."});
+    has!(out, "expected implementer, planner or tester");
+    out = call_err!(lead, "delegate_task", {"role":"planner","title":"No commands","brief":"A read-only planner must not get executable acceptance commands.","acceptance":[{"text":"No writes","cmd":"touch forbidden"}]});
+    has!(out, "text criteria only");
+    let main_before_plan = h.git(&["rev-parse", "HEAD"]);
+    let planner_branch_before = h.git(&["rev-parse", "agent/codex-2"]);
+    call!(lead, "delegate_task", {"role":"planner","worker":"codex-2","title":"Plan subtraction tests","brief":"Investigate subtraction and propose an ordered test and implementation plan.","acceptance":["Must not change files"]});
+    let plan_id: i64 = h.agent("codex-2", "current_task").unwrap().parse().unwrap();
+    assert_eq!(
+        h.db()
+            .query_row("SELECT kind FROM tasks WHERE id=?", [plan_id], |r| r
+                .get::<_, String>(0))
+            .unwrap(),
+        "plan"
+    );
+    out = call!(same_kind, "get_task");
+    has!(out, "detached at plan snapshot");
+    has!(out, "Planner task: read-only investigation");
+    assert_eq!(
+        h.sh("git", &["rev-parse", "HEAD"], &codex_dir),
+        main_before_plan
+    );
+    assert!(h
+        .sh("git", &["branch", "--show-current"], &codex_dir)
+        .trim()
+        .is_empty());
+    // An ignored marker makes the configured check fail if either planner operation runs it.
+    writeln!(
+        OpenOptions::new()
+            .append(true)
+            .open(h.repo.join(".git/info/exclude"))
+            .unwrap(),
+        "CHECK_FAIL"
+    )
+    .unwrap();
+    fs::write(
+        codex_dir.join("CHECK_FAIL"),
+        "check must be skipped for plans",
+    )
+    .unwrap();
+    fs::write(codex_dir.join("planner-stray"), "forbidden edit").unwrap();
+    out = call_err!(same_kind, "report_done", {"task_id":plan_id,"summary":"Plan: inspect app.js, then add independent tests.","verification":"Read app.js and reviewed the exports."});
+    has!(out, "discarded back to the plan snapshot");
+    assert!(!codex_dir.join("planner-stray").exists());
+    assert_eq!(h.task_status(plan_id), "in_progress");
+    call!(same_kind, "report_done", {"task_id":plan_id,"summary":"Plan: inspect app.js, then add independent tests.","verification":"Read app.js and reviewed the exports."});
+    assert_eq!(h.task_status(plan_id), "done");
+    out = call!(lead, "get_task_diff", {"task_id":plan_id});
+    has!(out, "read-only; no diff or merge check");
+    has!(out, "Plan: inspect app.js");
+    out = call_err!(lead, "request_review", {"task_id":plan_id});
+    has!(out, "planner task");
+    out = call_err!(lead, "request_changes", {"task_id":plan_id,"feedback":"Refresh the investigation against the latest base.","update_base":true});
+    has!(out, "Planner tasks cannot use update_base");
+    call!(lead, "request_changes", {"task_id":plan_id,"feedback":"Include ordered tasks, dependencies and acceptance commands in the plan summary."});
+    out = call!(same_kind, "get_task");
+    has!(out, "Review feedback (round 1)");
+    assert!(h
+        .sh("git", &["branch", "--show-current"], &codex_dir)
+        .trim()
+        .is_empty());
+    call!(same_kind, "report_done", {"task_id":plan_id,"summary":"Plan: add independent subtraction tests, then review and merge them. Verify with node role.test.mjs. No production changes.","verification":"Read app.js; confirmed the public sub export."});
+    out = call!(lead, "approve_task", {"task_id":plan_id,"rationale":"The read-only plan covers the requested test scope."});
+    has!(out, "accepted (approved). Nothing was merged");
+    assert_eq!(h.task_status(plan_id), "approved");
+    assert_eq!(h.agent("codex-2", "current_task"), None);
+    assert_eq!(h.git(&["rev-parse", "HEAD"]), main_before_plan);
+    assert_eq!(
+        h.git(&["rev-parse", "agent/codex-2"]),
+        planner_branch_before
+    );
+    assert_eq!(
+        h.sh("git", &["branch", "--show-current"], &codex_dir)
+            .trim(),
+        "agent/codex-2"
+    );
+    assert!(h
+        .sh("git", &["status", "--porcelain"], &codex_dir)
+        .trim()
+        .is_empty());
+    let decision = read(h.repo.join(".agent-bus/logs/reviews.jsonl"))
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|entry| entry["task_id"] == plan_id && entry["decision"] == "approved")
+        .unwrap();
+    assert_eq!(decision["merged"], false);
+    assert_eq!(decision["check"], "none");
+    fs::remove_file(codex_dir.join("CHECK_FAIL")).unwrap();
+
+    let production_before = read(h.repo.join("app.js"));
+    call!(lead, "delegate_task", {"role":"tester","worker":"codex-2","title":"Independent subtraction tests","brief":"Write an automated test of positive-input subtraction without changing production code.","acceptance":[{"text":"Independent subtraction test passes","cmd":"node role.test.mjs"}]});
+    let test_id: i64 = h.agent("codex-2", "current_task").unwrap().parse().unwrap();
+    assert_eq!(
+        h.db()
+            .query_row("SELECT kind FROM tasks WHERE id=?", [test_id], |r| r
+                .get::<_, String>(0))
+            .unwrap(),
+        "test"
+    );
+    out = call!(same_kind, "get_task");
+    has!(out, "Tester task: write or extend automated tests");
+    has!(out, "Do not change production (non-test) code");
+    out = call_err!(same_kind, "report_done", {"task_id":test_id,"summary":"Test is not written yet; acceptance must refuse.","verification":"The acceptance test is missing."});
+    has!(out, "Not reported: Acceptance criterion");
+    fs::write(codex_dir.join("role.test.mjs"), "import assert from 'node:assert/strict';\nimport { sub } from './app.js';\nassert.equal(sub(4, 1), 3);\n").unwrap();
+    out = call!(same_kind, "report_done", {"task_id":test_id,"summary":"Added independent positive-input subtraction coverage.","verification":"node role.test.mjs: passed."});
+    has!(out, "Acceptance commands: 1/1 passed");
+    out = call!(lead, "approve_task", {"task_id":test_id,"commit_message":"Add independent subtraction tests"});
+    has!(out, "merged");
+    assert_eq!(h.task_status(test_id), "merged");
+    assert_eq!(read(h.repo.join("app.js")), production_before);
+    assert!(h.repo.join("role.test.mjs").is_file());
+
+    for action in ["cancel_task", "stop_worker"] {
+        call!(lead, "delegate_task", {"role":"planner","worker":"codex-2","title":"Cancelled planning","brief":"Inspect the code without making changes, then wait for cancellation."});
+        let id: i64 = h.agent("codex-2", "current_task").unwrap().parse().unwrap();
+        fs::write(
+            codex_dir.join("discard-plan-edit"),
+            "discard on cancellation",
+        )
+        .unwrap();
+        let args = if action == "cancel_task" {
+            json!({"task_id":id})
+        } else {
+            json!({"worker":"codex-2"})
+        };
+        tool(&lead, action, args, false).await;
+        assert_eq!(h.task_status(id), "cancelled");
+        assert_eq!(h.agent("codex-2", "current_task"), None);
+        assert_eq!(
+            h.sh("git", &["branch", "--show-current"], &codex_dir)
+                .trim(),
+            "agent/codex-2"
+        );
+        assert!(h
+            .sh("git", &["status", "--porcelain"], &codex_dir)
+            .trim()
+            .is_empty());
+    }
     same_kind.close().await.unwrap();
     reviewer.close().await.unwrap();
     worker.close().await.unwrap();

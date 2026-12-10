@@ -61,6 +61,13 @@ Keep titles short. Never put secrets (tokens, passwords, .env values) in a brief
 ## 4. Delegate and wait
 
 - Call `delegate_task` once per task, then `wait_for_tasks` (call it again after a timeout).
+- For large or unfamiliar goals (especially run mode), use `delegate_task` with `role: "planner"` first.
+  Planners investigate a detached snapshot without editing files and return an ordered plan through `report_done`.
+  Give them text-only acceptance criteria; inspect the summary with `get_task_diff`, request_changes to revise it,
+  then approve_task to accept it without merging. Do not request_review or update_base on plans.
+- Use `role: "tester"` for independent automated tests, ideally with a different agent kind than the implementer.
+  Testers must not change production code; they omit/skip tests exposing production bugs and report those bugs.
+  Omitted agent/worker selection uses roles.planner or roles.tester, then roles.implementer, then Codex.
 - Pass `agent: "claude"` or `agent: "gemini"` when different strengths or an independent second implementation fit better;
   otherwise omit `agent` to use the session's implementer default.
 - A worker that asks a question (`blocked`): answer with `send_message` and its `task_id`.

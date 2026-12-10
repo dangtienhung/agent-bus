@@ -275,10 +275,12 @@ pub fn snapshot_tree(dir: &Path) -> anyhow::Result<String> {
     )?;
     let real_index = dir.join(rel.trim());
     // A temporary directory reserves the temporary index path without adding a runtime dependency.
+    static NEXT_INDEX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let temp = std::env::temp_dir().join(format!(
-        "agent-bus-index-{}-{}",
+        "agent-bus-index-{}-{}-{}",
         std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+        NEXT_INDEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     fs::create_dir(&temp)?;
     let index = temp.join("index");
@@ -366,6 +368,19 @@ pub fn tree_diff(
         truncated,
     })
 }
+pub fn tree_at(cwd: &Path, commit: &str) -> anyhow::Result<String> {
+    Ok(must(
+        "git",
+        &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+        &RunOptions {
+            cwd: Some(cwd),
+            ..Default::default()
+        },
+    )?
+    .trim()
+    .to_owned())
+}
+
 pub fn rev_parse(cwd: &Path, rev: &str) -> anyhow::Result<String> {
     Ok(must(
         "git",

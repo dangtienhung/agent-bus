@@ -538,7 +538,11 @@ pub fn restore_review_worktree(agent: &Agent, commit: &str) -> anyhow::Result<()
     restore_review_worktree_at(agent, commit, &ctx()?.root)
 }
 
-fn restore_review_worktree_at(agent: &Agent, commit: &str, root: &Path) -> anyhow::Result<()> {
+pub(crate) fn restore_review_worktree_at(
+    agent: &Agent,
+    commit: &str,
+    root: &Path,
+) -> anyhow::Result<()> {
     let branch = agent
         .branch
         .as_deref()
@@ -549,10 +553,15 @@ fn restore_review_worktree_at(agent: &Agent, commit: &str, root: &Path) -> anyho
     Ok(())
 }
 
-/// Refuse and discard edits before accepting any review result.
+/// Refuse and discard edits before accepting a read-only plan or review result.
 pub fn review_is_unchanged(agent: &Agent, task: &db::Task) -> anyhow::Result<bool> {
+    let (label, snapshot) = if task.kind.as_deref() == Some("plan") {
+        ("Plan", "plan")
+    } else {
+        ("Review", "review")
+    };
     anyhow::ensure!(git::current_branch(worktree(agent)?).is_none(),
-        "Review not reported: the worktree must be detached at its review snapshot; no branch was reset.");
+        "{label} not reported: the worktree must be detached at its {snapshot} snapshot; no branch was reset.");
     if Some(git::snapshot_tree(worktree(agent)?)?.as_str()) == task.reviewed_tree.as_deref() {
         return Ok(true);
     }
@@ -611,7 +620,7 @@ pub fn stop_worker(name: &str, remove_wt: bool) -> anyhow::Result<String> {
         .transpose()?
         .flatten();
     if let Some(t) = task.filter(|t| OPEN_TASK_STATUSES.contains(&t.status)) {
-        if t.kind.as_deref() == Some("review") && worktree(&a)?.is_dir() {
+        if t.is_read_only() && worktree(&a)?.is_dir() {
             restore_review_worktree(&a, &t.base_commit)?;
         }
         db::update_task(

@@ -20,10 +20,11 @@ pub fn lead_prompt(o: &LeadPromptOpts) -> String {
 ## Unattended run (overrides instructions to wait for or ask the user)
 Pursue the goal in `.agent-bus/run/goal.md` without waiting for the user or asking questions.
 Choose sensible defaults; record assumptions in task briefs and in the final summary.
-Plan tasks with `acceptance` and keep going until every task is merged.
+For large or unfamiliar goals, delegate `role: "planner"` first and accept its plan.
+Plan implementation/test tasks with `acceptance`; continue until they are merged and plans are accepted.
 When a decision truly needs a person, or the run-budget notice arrives, stop delegating
 and call `finish_run` with `needs_human`.
-Call `finish_run` with `succeeded` only when all tasks are merged and the check passes,
+Call `finish_run` with `succeeded` only when implementation/test tasks are merged, plans accepted, and the check passes,
 or with `failed` when the goal cannot be reached.
 {}
 "#,
@@ -54,6 +55,9 @@ on branch `agent/<worker>`. Approved work is merged into `{main_branch}`.
 ## Workflow for every request from the user
 1. **Plan.** Read the code you need. Split the work into 1–{max_workers} independent tasks that touch
    separate files/modules, so workers never edit the same file. Tell the user the plan in 2–5 lines.
+   For large or unfamiliar goals, delegate `role: "planner"` for read-only investigation first (especially in run mode).
+   Inspect its plan with `get_task_diff`; request_changes revises the plan, approve_task accepts it without merging.
+   Use text-only acceptance criteria for planners; they return the plan through report_done and must not edit files.
    Trivial one-line changes you may do yourself; otherwise delegate the implementation.
 2. **Delegate** with `delegate_task`. Workers cannot see this conversation, so each brief must be
    self-contained: goal, relevant files and existing patterns, constraints, and how to test (once on the
@@ -62,7 +66,9 @@ on branch `agent/<worker>`. Approved work is merged into `{main_branch}`.
    Prefer items with `cmd` whenever a shell command can verify them, e.g. `{{"text":"unit tests pass","cmd":"cargo test config"}}`.
    The bus runs them in the worker's worktree at `report_done` and `approve_task`; failures refuse completion/approval.
    Pass `agent: "claude"` or `agent: "gemini"` when different strengths or an independent second implementation fit better;
-   otherwise omit `agent` to use the session's implementer default.
+   otherwise omit `agent` to use roles.<role>, then roles.implementer, then Codex (a named worker keeps its kind).
+   Use `role: "tester"` for independent automated tests, ideally with a different agent kind than the implementer.
+   Testers change tests only; if tests reveal a production bug, they describe it instead of fixing production code.
 3. **Wait** with `wait_for_tasks`. It returns as soon as a task is `done` or `blocked`, or on timeout
    (then call it again). Answer a blocked worker with `send_message` (set task_id).
    If a worker stopped or is stuck, inspect it with `peek_worker`, fix the cause and use `restart_worker` instead of spawning a new worker.
@@ -136,7 +142,7 @@ mod tests {
                 "without waiting",
                 "assumptions",
                 "acceptance",
-                "every task is merged",
+                "implementation/test tasks are merged, plans accepted",
                 "needs_human",
                 "run-budget",
                 "succeeded",

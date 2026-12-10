@@ -29,6 +29,8 @@ pub struct SessionConfig {
 pub struct RolesConfig {
     pub implementer: Option<String>,
     pub reviewer: Option<String>,
+    pub planner: Option<String>,
+    pub tester: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
@@ -100,6 +102,8 @@ impl ProjectConfig {
         for (key, value) in [
             ("roles.implementer", &self.roles.implementer),
             ("roles.reviewer", &self.roles.reviewer),
+            ("roles.planner", &self.roles.planner),
+            ("roles.tester", &self.roles.tester),
         ] {
             if let Some(kind) = value {
                 anyhow::ensure!(
@@ -153,6 +157,8 @@ impl ProjectConfig {
             ("gemini_worker_args", gemini.and_then(|a| a.args.clone())),
             ("role_implementer", self.roles.implementer.clone()),
             ("role_reviewer", self.roles.reviewer.clone()),
+            ("role_planner", self.roles.planner.clone()),
+            ("role_tester", self.roles.tester.clone()),
         ]
         .into_iter()
         .filter_map(|(key, value)| value.map(|value| (key, value)))
@@ -235,7 +241,7 @@ mod tests {
         for (source, key) in [
             ("typo = true", "typo"),
             ("[session]\nmax_worker = 3", "max_worker"),
-            ("[roles]\nplanner = 'codex'", "planner"),
+            ("[roles]\nunknown = 'codex'", "unknown"),
             ("[agents.codex]\ncommand = 'codex'", "command"),
             ("[session]\nmax_workers = 'three'", "max_workers"),
             ("[session]\nmax_rounds = -1", "max_rounds"),
@@ -274,6 +280,26 @@ mod tests {
                 ("role_reviewer", "gemini".into()),
             ]
         );
+    }
+
+    #[test]
+    fn planner_and_tester_roles_accept_all_kinds_and_contribute_metadata() {
+        for kind in ["codex", "claude", "gemini"] {
+            let root = fixture(&format!("[roles]\nplanner='{kind}'\ntester='{kind}'"));
+            assert_eq!(
+                load(root.path()).unwrap().unwrap().meta_pairs(),
+                vec![("role_planner", kind.into()), ("role_tester", kind.into())]
+            );
+        }
+        for (role, value) in [
+            ("planner", "'unknown'"),
+            ("tester", "'Gemini'"),
+            ("planner", "1"),
+            ("tester", "[]"),
+        ] {
+            let root = fixture(&format!("[roles]\n{role}={value}"));
+            assert!(load(root.path()).unwrap_err().to_string().contains(role));
+        }
     }
 
     #[test]

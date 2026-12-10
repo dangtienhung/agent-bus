@@ -28,6 +28,21 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn check_prints_planner_and_tester_roles() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("agent-bus.toml"),
+            "[roles]\nplanner='gemini'\ntester='codex'",
+        )
+        .unwrap();
+        assert_eq!(
+            check(root.path()).unwrap(),
+            "role_planner = \"gemini\"\nrole_tester = \"codex\"\n"
+        );
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn check_prints_gemini_keys_without_creating_bus_state() {
         let root = tempfile::tempdir().unwrap();
         fs::write(

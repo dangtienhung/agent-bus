@@ -247,6 +247,12 @@ Agents share structured tasks, feedback and messages through the MCP server back
 
 ### Independent reviews
 
+`delegate_task` also accepts `role: "planner"` or `role: "tester"` (default: `implementer`). Kind selection is `agent` > named worker's kind > `roles.<role>` > `roles.implementer` > Codex. Use planners for large or unfamiliar goals, including run mode, and testers for independent coverage, ideally from a different agent kind.
+
+Planner tasks investigate a detached snapshot of the main branch without editing files and return an ordered plan in `report_done.summary`. Acceptance criteria must be text only; bus checks are skipped. `get_task_diff` shows the plan with no patch or merge check. `request_changes` revises the plan at the same snapshot (`update_base` is refused); `approve_task` accepts it without checking, committing or merging, and restores the worker's branch. `request_review` is refused. Reporting edits discards them and refuses completion; cancelling or stopping a planner also restores its worktree. Ignored build output is allowed.
+
+Tester tasks write or extend automated tests and follow the usual check, independent review and merge lifecycle. They must not change production code. If a test exposes a production bug, leave it out or skip it using the project's convention, and describe the bug precisely in the report.
+
 For a non-trivial diff, the lead can call `request_review` on a `done` implementation task. `task_id` is required; optional `focus` supplies review guidance, `agent` selects `codex`, `claude` or `gemini`, and `worker` names an existing reviewer. Kind selection is `agent` > the named worker's kind > `roles.reviewer` in `agent-bus.toml` > Claude for Codex/Gemini implementations or Codex for Claude implementations. When both `agent` and `worker` are supplied, they must agree. The implementer is never its own reviewer; only one review per implementation task may be open, and reviewers share the worker limit.
 
 ```json
@@ -346,13 +352,14 @@ The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in
 | `agents.gemini.args` | — | — | `--yolo`, or `--approval-mode auto_edit` in safe mode |
 | `agents.claude.args` | — | — | `--dangerously-skip-permissions`, or `--permission-mode acceptEdits` in safe mode; workers only |
 | `roles.implementer` | — | — | `codex`; sets `delegate_task`'s default worker kind when `agent` and `worker` are omitted |
+| `roles.planner` / `roles.tester` | — | — | Unset; falls back to `roles.implementer`, then Codex |
 | `roles.reviewer` | — | — | Unset; default kind for `request_review` when `agent` and `worker` are omitted; falls back to Claude for Codex/Gemini implementations or Codex for Claude implementations |
 
 `--safe` always enables safe mode. Otherwise, a set `AGENT_BUS_SAFE_MODE` enables it only when its value is `1`; `0` or an empty value overrides `safe = true` in the file. Explicit Codex, Claude or Gemini worker arguments replace their defaults, including permission flags. The example file leaves argument overrides commented out; safe mode warns on stderr if resolved worker arguments still contain bypass flags. `agents.claude.args` does not affect the lead's extra `AGENT_BUS_CLAUDE_ARGS`.
 
 Worker/review limits must be positive integers; time budgets are non-negative integers (`0` disables), layout is `background` or `split`, and roles/agent names are `codex`, `claude` or `gemini`. Unknown keys and invalid types or values produce an error naming the file and key. `agent-bus config check` validates and prints explicit settings without starting agents or modifying the bus database; it prints `No agent-bus.toml found.` when absent.
 
-Each new session writes resolved values, including defaults for removed role and worker-argument keys, so old overrides do not linger in `bus.db`. `run --resume` keeps its original budget/start time and the existing saved limits, session name, check, layout, task budget and permission-mode restoration through CLI arguments, with the same override rules as before. Binaries, worker arguments and roles are resolved again from environment > file > defaults, exactly as for a new session.
+Each new session writes resolved values, including empty defaults for removed planner/tester/reviewer roles and defaults for worker-argument keys, so old overrides do not linger in `bus.db`. `run --resume` keeps its original budget/start time and the existing saved limits, session name, check, layout, task budget and permission-mode restoration through CLI arguments, with the same override rules as before. Binaries, worker arguments and roles are resolved again from environment > file > defaults, exactly as for a new session.
 
 ## MCP tools
 

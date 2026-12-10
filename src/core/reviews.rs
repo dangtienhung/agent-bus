@@ -106,6 +106,11 @@ pub fn require_reviewable(db: &Db, task: &Task, reviewer: Option<&str>) -> anyho
         task.id
     );
     anyhow::ensure!(
+        task.kind.as_deref() != Some("plan"),
+        "Task #{} is a planner task; request_review requires an implementation task.",
+        task.id
+    );
+    anyhow::ensure!(
         task.status == TaskStatus::Done,
         "Task #{} is {}; only a done implementation task can be reviewed.",
         task.id,
@@ -305,6 +310,44 @@ pub fn recent(dir: &Path, count: usize) -> anyhow::Result<Vec<String>> {
 mod tests {
     use super::*;
     use crate::core::db::{create_task, get_task, open_db, NewTask};
+
+    #[test]
+    fn plans_cannot_be_reviewed_but_test_tasks_use_the_implementation_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_db(dir.path()).unwrap();
+        let id = db::create_task(
+            &db,
+            &db::NewTask {
+                acceptance: None,
+                title: "Tests",
+                brief: "Tests",
+                worker: "gemini-1",
+                base: "base",
+            },
+        )
+        .unwrap();
+        db::update_task(
+            &db,
+            id,
+            &db::TaskUpdate {
+                status: Some(TaskStatus::Done),
+                kind: Some("test".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut task = db::get_task(&db, id).unwrap().unwrap();
+        require_reviewable(&db, &task, Some("claude-1")).unwrap();
+        require_implementation_task(&task).unwrap();
+        require_lead_implementation_task(&task).unwrap();
+        task.kind = Some("plan".into());
+        assert!(require_reviewable(&db, &task, Some("claude-1"))
+            .unwrap_err()
+            .to_string()
+            .contains("planner task"));
+        require_implementation_task(&task).unwrap();
+        require_lead_implementation_task(&task).unwrap();
+    }
 
     #[test]
     fn reviewer_kind_obeys_explicit_role_and_opposite_defaults() {
