@@ -15,12 +15,8 @@ pub const SAFE_GEMINI_WORKER_ARGS: &str = "--approval-mode auto_edit";
 pub const BYPASS_GEMINI_WORKER_ARGS: &str = "--yolo";
 
 pub const LEAD_TOOL_TIMEOUT_SEC: u64 = 1800;
-// Lead launch wiring consumes these in the next implementation task.
-#[allow(dead_code)]
 pub const SAFE_CODEX_LEAD_ARGS: &str = "-s workspace-write -a on-request";
-#[allow(dead_code)]
 pub const BYPASS_GEMINI_LEAD_ARGS: &str = "--yolo";
-#[allow(dead_code)]
 pub const SAFE_GEMINI_LEAD_ARGS: &str = "";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,8 +228,7 @@ fn codex_agent_overrides(
     overrides
 }
 
-/// Runtime adapter for the lead selection/launch wiring in the next task.
-#[allow(dead_code)]
+/// `-c` overrides for a Codex lead, launched by `up --lead codex`.
 pub fn codex_lead_overrides(
     bus_dir: &Path,
     cli: &str,
@@ -255,8 +250,7 @@ pub fn codex_lead_overrides(
     overrides
 }
 
-/// Runtime adapter for the lead selection/launch wiring in the next task.
-#[allow(dead_code)]
+/// System settings for a Gemini lead, launched by `up --lead gemini`.
 pub fn gemini_lead_settings(bus_dir: &Path, cli: &str) -> anyhow::Result<serde_json::Value> {
     for path in [bus_dir.to_string_lossy(), cli.into()] {
         anyhow::ensure!(

@@ -55,7 +55,7 @@ fn parse(
             "--pr" => pr = true,
             "--safe" | "--no-attach" => up_args.push(arg.clone()),
             "--spec" | "--run-budget-min" | "--max-workers" | "--max-rounds" | "--session"
-            | "--check" | "--layout" | "--task-budget-min" => {
+            | "--check" | "--layout" | "--task-budget-min" | "--lead" => {
                 let value = args
                     .next()
                     .filter(|s| !s.is_empty() || arg == "--check")
@@ -137,32 +137,42 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             "No previous run found. Start one with agent-bus run \"<goal>\" or --spec FILE before using --resume.");
         let db = open_db(p.db.parent().unwrap())?;
         resume_goal(&db, &p)?;
-        // Preserve the session's verification gate and settings unless explicitly overridden.
-        for (option, key, env) in [
-            ("--max-workers", "max_workers", ""),
-            ("--max-rounds", "max_rounds", ""),
-            ("--session", "session", ""),
-            ("--check", "check_cmd", "AGENT_BUS_CHECK_CMD"),
-            ("--layout", "layout", "AGENT_BUS_LAYOUT"),
-            (
-                "--task-budget-min",
-                "task_budget_min",
-                "AGENT_BUS_TASK_BUDGET_MIN",
-            ),
-        ] {
-            if !args.iter().any(|arg| arg == option)
-                && (env.is_empty() || std::env::var_os(env).is_none())
-            {
-                if let Some(value) = get_meta(&db, key)? {
-                    args.extend([option.into(), value]);
-                }
-            }
-        }
-        if get_meta(&db, "permission_mode")?.as_deref() == Some("safe") {
-            args.push("--safe".into());
-        }
+        restore_session_args(&db, &mut args, &|env| std::env::var_os(env).is_some())?;
     }
     up::start_session(&args, Some(config))
+}
+
+/// Preserve the session's verification gate and settings unless explicitly overridden.
+/// A database without a key restores nothing, so an old session resolves as a new one
+/// (for `lead_kind`: environment > file > claude, which old sessions always were).
+fn restore_session_args(
+    db: &Db,
+    args: &mut Vec<String>,
+    env_set: &dyn Fn(&str) -> bool,
+) -> anyhow::Result<()> {
+    for (option, key, env) in [
+        ("--max-workers", "max_workers", ""),
+        ("--max-rounds", "max_rounds", ""),
+        ("--session", "session", ""),
+        ("--check", "check_cmd", "AGENT_BUS_CHECK_CMD"),
+        ("--layout", "layout", "AGENT_BUS_LAYOUT"),
+        (
+            "--task-budget-min",
+            "task_budget_min",
+            "AGENT_BUS_TASK_BUDGET_MIN",
+        ),
+        ("--lead", "lead_kind", "AGENT_BUS_LEAD"),
+    ] {
+        if !args.iter().any(|arg| arg == option) && (env.is_empty() || !env_set(env)) {
+            if let Some(value) = get_meta(db, key)? {
+                args.extend([option.into(), value]);
+            }
+        }
+    }
+    if get_meta(db, "permission_mode")?.as_deref() == Some("safe") {
+        args.push("--safe".into());
+    }
+    Ok(())
 }
 
 fn branch_name(started: &str) -> String {
@@ -433,6 +443,40 @@ mod tests {
         ] {
             assert!(parse(&args(&values), None, || Ok(None)).is_err());
         }
+    }
+
+    #[test]
+    fn run_passes_lead_through_and_resume_restores_it_unless_overridden() {
+        let (up, run) = parse(&args(&["--lead", "gemini", "goal"]), None, || Ok(None)).unwrap();
+        assert_eq!(up, args(&["--lead", "gemini"]));
+        assert!(matches!(run, RunConfig::New { goal, .. } if goal == "goal"));
+        let (up, run) = parse(&args(&["--resume", "--lead", "codex"]), None, || Ok(None)).unwrap();
+        assert_eq!(up, args(&["--lead", "codex"]));
+        assert!(matches!(run, RunConfig::Resume));
+        assert!(parse(&args(&["goal", "--lead"]), None, || Ok(None)).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(dir.path()).unwrap();
+        let restored = |given: &[&str], env: bool| {
+            let mut values = args(given);
+            restore_session_args(&db, &mut values, &|key| env && key == "AGENT_BUS_LEAD").unwrap();
+            values
+        };
+        // An old database without lead_kind restores nothing: up resolves env > file > claude.
+        assert!(restored(&[], false).is_empty());
+        set_meta(&db, "lead_kind", "gemini").unwrap();
+        assert_eq!(restored(&[], false), args(&["--lead", "gemini"]));
+        assert_eq!(
+            restored(&["--lead", "codex"], false),
+            args(&["--lead", "codex"])
+        );
+        assert!(restored(&[], true).is_empty());
+        set_meta(&db, "layout", "split").unwrap();
+        set_meta(&db, "permission_mode", "safe").unwrap();
+        assert_eq!(
+            restored(&[], false),
+            args(&["--layout", "split", "--lead", "gemini", "--safe"])
+        );
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub struct SessionConfig {
     pub run_budget_min: Option<u64>,
     pub layout: Option<String>,
     pub safe: Option<bool>,
+    pub lead: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
@@ -178,6 +179,12 @@ impl ProjectConfig {
             anyhow::ensure!(
                 matches!(layout.as_str(), "background" | "split"),
                 "session.layout must be background or split (got '{layout}')"
+            );
+        }
+        if let Some(lead) = &self.session.lead {
+            anyhow::ensure!(
+                matches!(lead.as_str(), "codex" | "claude" | "gemini"),
+                "session.lead must be codex, claude or gemini (got '{lead}')"
             );
         }
         for (key, value) in [
@@ -348,6 +355,7 @@ impl ProjectConfig {
                     .safe
                     .map(|safe| if safe { "safe" } else { "bypass" }.into()),
             ),
+            ("lead_kind", self.session.lead.clone()),
             ("codex_bin", codex.and_then(|a| a.bin.clone())),
             ("codex_args", codex.and_then(|a| a.args.clone())),
             ("claude_bin", claude.and_then(|a| a.bin.clone())),
@@ -687,6 +695,33 @@ env = { CONFIG = "{mcp_config}" }
             );
             assert!(error.contains(key), "{error}");
         }
+    }
+
+    #[test]
+    fn session_lead_accepts_known_kinds_and_rejects_others() {
+        for kind in ["codex", "claude", "gemini"] {
+            let root = fixture(&format!("[session]\nlead = '{kind}'"));
+            assert_eq!(
+                load(root.path()).unwrap().unwrap().meta_pairs(),
+                vec![("lead_kind", kind.into())]
+            );
+        }
+        for value in ["x", "Codex", "", "generic"] {
+            let root = fixture(&format!("[session]\nlead = '{value}'"));
+            let error = load(root.path()).unwrap_err().to_string();
+            assert!(
+                error.contains(root.path().join("agent-bus.toml").to_str().unwrap()),
+                "{error}"
+            );
+            assert!(
+                error.ends_with(&format!(
+                    "session.lead must be codex, claude or gemini (got '{value}')"
+                )),
+                "{error}"
+            );
+        }
+        let root = fixture("[session]\nlead = 1");
+        assert!(load(root.path()).unwrap_err().to_string().contains("lead"));
     }
 
     #[test]

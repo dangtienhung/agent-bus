@@ -65,6 +65,20 @@ mod tests {
     }
 
     #[test]
+    fn check_prints_lead_kind_and_rejects_unknown_leads() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("agent-bus.toml");
+        fs::write(&file, "[session]\nlead = 'codex'").unwrap();
+        assert_eq!(check(root.path()).unwrap(), "lead_kind = \"codex\"\n");
+        fs::write(&file, "[session]\nlead = 'x'").unwrap();
+        assert!(check(root.path())
+            .unwrap_err()
+            .to_string()
+            .contains("session.lead must be codex, claude or gemini (got 'x')"));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn check_prints_gemini_keys_without_creating_bus_state() {
         let root = tempfile::tempdir().unwrap();
         fs::write(
