@@ -27,6 +27,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - A lead `send_message` or `amend_task` restarts a working task's reminders. After the first `worker_stalled`, later turns that ended without a report were silent.
 - A notice that could not be typed into a pane is no longer marked delivered.
+- The project check and acceptance commands end when their shell exits. A background job that kept the output pipes open made a passing check wait for it, or count as timed out; one that had left the process group could hang the call.
+- `request_changes` with `update_base` no longer fails on a conflict in a file that is not UTF-8 (Latin-1 text, binaries). It failed after the worktree had been reset, leaving the task on its old base.
+- `wait_for_tasks` names tasks whose worker has stopped and points to `restart_worker` / `cancel_task`. It used to return at once with "Ns passed with no new event. Call wait_for_tasks again".
 - `report_blocked` is refused on a task that is no longer in progress or blocked, so a worker that has not seen a cancellation yet cannot reopen a cancelled, done, approved or merged task. `cancel_task` discards a worktree only while its worker still holds that task.
 - `approve_task` merges the worker branch when the worker committed its own work: such a task was recorded as `merged` with "Nothing to commit" while the commit stayed on `agent/<worker>`.
 - The lead's Stop hook reads waiting notices and marks the lead idle in one `IMMEDIATE` transaction. A message posted between the two steps could be left undelivered with the lead idle.

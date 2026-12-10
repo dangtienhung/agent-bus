@@ -398,6 +398,7 @@ impl BusServer {
                     }
                 };
                 let mut in_flight = 0;
+                let mut stopped = Vec::new();
                 for t in &tasks {
                     if !WORKING_TASK_STATUSES.contains(&t.status) {
                         continue;
@@ -408,6 +409,7 @@ impl BusServer {
                             || (w.pane_id.is_some() && !c.tmux.pane_alive(w.pane_id.as_deref()))
                     });
                     if dead {
+                        stopped.push(t.id);
                         if let Some(w) = w {
                             set_agent_status(&c.db(), &w.name, AgentStatus::Stopped)?;
                             report_worker_stopped(&w.name)?;
@@ -431,7 +433,7 @@ impl BusServer {
                         return Ok(fail("wait_for_tasks was cancelled."));
                     }
                     let inbox = read_inbox(&c.db(), LEAD)?;
-                    return Ok(text(wait_report(&tasks, &inbox, a.timeout_sec)));
+                    return Ok(text(wait_report(&tasks, &inbox, a.timeout_sec, &stopped)));
                 }
                 sleep(POLL_MS, Some(&call.ct)).await;
             }
@@ -1004,7 +1006,9 @@ fn short(commit: &str) -> &str {
         .map_or(commit.len(), |(i, _)| i)]
 }
 
-fn wait_report(tasks: &[Task], inbox: &[Message], timeout_sec: i64) -> String {
+/// `stopped` lists working tasks whose worker is gone: they are not in flight, so the wait
+/// returns at once and "wait again" would be the wrong advice for them.
+fn wait_report(tasks: &[Task], inbox: &[Message], timeout_sec: i64, stopped: &[i64]) -> String {
     let fresh = |t: &Task, kind: &str| {
         inbox
             .iter()
@@ -1059,14 +1063,35 @@ fn wait_report(tasks: &[Task], inbox: &[Message], timeout_sec: i64) -> String {
             pending.join(", ")
         ));
     }
-    if inbox.is_empty()
-        && tasks
-            .iter()
-            .any(|t| WORKING_TASK_STATUSES.contains(&t.status))
-    {
+    let running = tasks
+        .iter()
+        .any(|t| WORKING_TASK_STATUSES.contains(&t.status) && !stopped.contains(&t.id));
+    if inbox.is_empty() && running {
         lines.push(format!(
             "{timeout_sec}s passed with no new event. Call wait_for_tasks again (or \
             peek_worker to check progress)."
+        ));
+    }
+    let gone = tasks
+        .iter()
+        .filter(|t| stopped.contains(&t.id))
+        .map(|t| format!("#{} ({})", t.id, t.worker))
+        .collect::<Vec<_>>();
+    if !gone.is_empty() {
+        let (whose, it) = if gone.len() == 1 {
+            ("its worker has", "it")
+        } else {
+            ("their workers have", "them")
+        };
+        lines.push(format!(
+            "Nothing will arrive for {}: {whose} stopped. Call restart_worker to relaunch {it} \
+            on the same task, or cancel_task.{}",
+            gone.join(", "),
+            if running {
+                ""
+            } else {
+                " Until then wait_for_tasks returns at once."
+            }
         ));
     }
     let status = tasks.iter().map(fmt_task).collect::<Vec<_>>().join("\n");
@@ -1267,30 +1292,49 @@ mod tests {
             read_at: None,
         };
         assert_eq!(
-            wait_report(&[], &[], WAIT_TIMEOUT_SEC),
+            wait_report(&[], &[], WAIT_TIMEOUT_SEC, &[]),
             "No tasks are running.\n\n\nStatus:\n(none)"
         );
         assert_eq!(
-            wait_report(std::slice::from_ref(&t), std::slice::from_ref(&m), 5),
+            wait_report(std::slice::from_ref(&t), std::slice::from_ref(&m), 5, &[]),
             "✔ Task #1 \"Example\" (codex-1) is done and needs review.\nWorker \
             summary:\nChanged a file\n\n\nStatus:\n#1 [done] Example → codex-1 (review \
             round 0)"
         );
         assert_eq!(
-            wait_report(std::slice::from_ref(&t), &[], 5),
+            wait_report(std::slice::from_ref(&t), &[], 5, &[]),
             "Still waiting for you: #1 (done). Review or answer them.\n\n\nStatus:\n#1 \
             [done] Example → codex-1 (review round 0)"
         );
         t.status = TaskStatus::InProgress;
-        assert!(wait_report(std::slice::from_ref(&t), &[], 5)
+        assert!(wait_report(std::slice::from_ref(&t), &[], 5, &[])
             .starts_with("5s passed with no new event."));
+        // A worker that has stopped will never report: waiting again is not the next step.
+        let stopped = wait_report(std::slice::from_ref(&t), &[], 5, &[1]);
+        assert!(
+            stopped.starts_with(
+                "Nothing will arrive for #1 (codex-1): its worker has stopped. Call \
+                restart_worker to relaunch it on the same task, or cancel_task. Until then \
+                wait_for_tasks returns at once."
+            ),
+            "{stopped}"
+        );
+        assert!(!stopped.contains("passed with no new event"));
+        // With another worker still running, the timeout line stays and the stopped one is named.
+        let mut running = t.clone();
+        running.id = 2;
+        running.worker = "codex-2".into();
+        let both = wait_report(&[t.clone(), running], &[], 5, &[1]);
+        assert!(both.starts_with("5s passed with no new event."), "{both}");
+        assert!(both.contains("Nothing will arrive for #1 (codex-1): its worker has stopped."));
+        assert!(!both.contains("returns at once"));
         t.status = TaskStatus::Blocked;
         let question = Message {
             kind: "task_blocked".into(),
             body: "Which file?".into(),
             ..m
         };
-        assert!(wait_report(&[t], &[question], 5)
+        assert!(wait_report(&[t], &[question], 5, &[])
             .starts_with("⚠ Task #1 \"Example\" (codex-1) is blocked. Question: Which file?"));
     }
 }

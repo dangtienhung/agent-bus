@@ -443,20 +443,24 @@ pub fn move_changes_onto(
         if !file.exists() || !fs::metadata(&file)?.is_file() {
             continue;
         }
-        let before = fs::read_to_string(&file)?;
-        let after: String = before
-            .split_inclusive('\n')
-            .map(|line| {
-                for mark in ["<<<<<<<", ">>>>>>>"] {
-                    for (rev, label) in [(&target, target_label), (&m.commit, "your changes")] {
-                        if let Some(rest) = line.strip_prefix(&format!("{mark} {rev}")) {
-                            return format!("{mark} {label}{rest}");
-                        }
-                    }
-                }
-                line.to_owned()
-            })
-            .collect();
+        // Bytes, not text: a conflicted file may be Latin-1 or binary, and by now the worktree
+        // has already been reset, so an error here would leave the task's base out of date.
+        let before = fs::read(&file)?;
+        let mut after = Vec::with_capacity(before.len());
+        for line in before.split_inclusive(|byte| *byte == b'\n') {
+            let relabelled = ["<<<<<<<", ">>>>>>>"].iter().find_map(|mark| {
+                [(&target, target_label), (&m.commit, "your changes")]
+                    .iter()
+                    .find_map(|(rev, label)| {
+                        let rest = line.strip_prefix(format!("{mark} {rev}").as_bytes())?;
+                        Some([format!("{mark} {label}").as_bytes(), rest].concat())
+                    })
+            });
+            match relabelled {
+                Some(relabelled) => after.extend(relabelled),
+                None => after.extend(line),
+            }
+        }
         if after != before {
             fs::write(file, after)?;
         }
@@ -643,6 +647,48 @@ mod tests {
         assert!(text.contains("THREE (worker)"));
         assert_eq!(fs::read_to_string(wt.join("new.txt")).unwrap(), "new\n");
         assert_eq!(git(&wt, &["diff", "--cached", "--name-only"]), "");
+    }
+    #[test]
+    fn move_handles_conflicts_in_files_that_are_not_utf8() {
+        let dir = repo();
+        let root = dir.path();
+        let work = tempfile::tempdir().unwrap();
+        let wt = work.path().join("wt");
+        // Latin-1 text (0xE9 is not valid UTF-8 on its own) and a binary file with NUL bytes.
+        fs::write(root.join("latin1.txt"), b"caf\xe9\ntwo\n").unwrap();
+        fs::write(root.join("image.bin"), b"\x00\x01base\xff").unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "base"]);
+        let base = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "agent/w",
+                wt.to_str().unwrap(),
+                &base,
+            ],
+        );
+        fs::write(root.join("latin1.txt"), b"caf\xe9 (main)\ntwo\n").unwrap();
+        fs::write(root.join("image.bin"), b"\x00\x01main\xff").unwrap();
+        git(root, &["commit", "-q", "-am", "main moves"]);
+        let main = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+        fs::write(wt.join("latin1.txt"), b"caf\xe9 (worker)\ntwo\n").unwrap();
+        fs::write(wt.join("image.bin"), b"\x00\x01work\xff").unwrap();
+        let mut conflicts = move_changes_onto(&wt, &base, &main, Some("main")).unwrap();
+        conflicts.sort();
+        assert_eq!(conflicts, ["image.bin", "latin1.txt"]);
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]).trim(), main);
+        // Markers are relabelled and every other byte is kept as it was.
+        assert_eq!(
+            fs::read(wt.join("latin1.txt")).unwrap(),
+            b"<<<<<<< main\ncaf\xe9 (main)\n=======\ncaf\xe9 (worker)\n>>>>>>> your changes\ntwo\n"
+        );
+        let image = fs::read(wt.join("image.bin")).unwrap();
+        assert!(image == b"\x00\x01main\xff" || image == b"\x00\x01work\xff");
     }
     #[test]
     fn snapshots_preserve_staging_and_handle_a_missing_index() {
