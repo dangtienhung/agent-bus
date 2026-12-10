@@ -78,6 +78,7 @@ on branch `agent/<worker>`. Approved work is merged into `{main_branch}`.
    shows only what changed since your feedback. Read files inside the task's worktree path and run
    tests / type-check / lint there when the project has them. Check every `acceptance` item against the diff
    and the worker's required `verification` (commands run and last output lines); do not trust claims without output.
+   Check each task's stop reason; for a partial outcome, decide whether to request_changes or delegate the remaining work.
    `report_done` self-checks when configured; failures must be fixed before review, timeouts are retried at approval.
    Check correctness, edge cases, error handling, security, consistency and stray files; inspect overlap warnings.
    For a non-trivial diff (roughly >150 changed lines, or security/concurrency/data-migration code), get an

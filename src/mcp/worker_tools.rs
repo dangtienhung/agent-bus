@@ -19,6 +19,28 @@ use rmcp::{
 };
 use std::{path::Path, time::Instant};
 
+fn validate_report_outcome(
+    task: &Task,
+    report: &ReportDone,
+    worktree: Option<&Path>,
+) -> anyhow::Result<()> {
+    if report.outcome == ReportOutcome::Partial {
+        anyhow::ensure!(report.remaining.as_deref().is_some_and(|text| text.trim().chars().count() >= 10),
+            "Not reported: outcome partial requires remaining to explain what is left undone and why (at least 10 characters).");
+    }
+    if report.outcome == ReportOutcome::NoChange {
+        anyhow::ensure!(
+            task.kind.as_deref() != Some("plan"),
+            "Not reported: planner tasks always produce a plan and cannot use outcome no_change."
+        );
+        let dir =
+            worktree.ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", task.worker))?;
+        anyhow::ensure!(crate::infra::git::snapshot_tree(dir)? == crate::infra::git::tree_at(dir, &task.base_commit)?,
+            "Not reported: outcome no_change requires no file changes from the task base; the worktree differs from base_commit.");
+    }
+    Ok(())
+}
+
 #[tool_router(router = worker_router, vis = "pub(super)")]
 impl BusServer {
     #[tool(description = GET_TASK_DESCRIPTION)]
@@ -33,7 +55,12 @@ impl BusServer {
             let (unread, updates) = {
                 let db = c.db();
                 if [TaskStatus::Assigned, TaskStatus::ChangesRequested, TaskStatus::Blocked].contains(&t.status) {
-                    update_task(&db, t.id, &TaskUpdate { status: Some(TaskStatus::InProgress), ..Default::default() })?;
+                    update_task(&db, t.id, &TaskUpdate {
+                        status: Some(TaskStatus::InProgress),
+                        stop_reason: (t.status == TaskStatus::Blocked).then_some(None),
+                        stop_detail: (t.status == TaskStatus::Blocked).then_some(None),
+                        ..Default::default()
+                    })?;
                 }
                 mark_task_notices_read(&db, &self.me, t.id)?;
                 (count_unread(&db, &self.me, &UnreadFilter::default())?, task_messages(&db, &self.me, "task_amended", t.id)?)
@@ -81,6 +108,10 @@ impl BusServer {
                         again.", t.id)));
                 }
             }
+            let worker = if a.outcome == ReportOutcome::NoChange {
+                get_agent(&c.db(), &self.me)?
+            } else { None };
+            validate_report_outcome(&t, &a, worker.as_ref().and_then(|w| w.worktree.as_deref()).map(Path::new))?;
             let mut checked = String::new();
             if t.kind.as_deref() != Some("plan") && !c.check_cmd.is_empty() {
                 let worker = get_agent(&c.db(), &self.me)?
@@ -136,8 +167,17 @@ impl BusServer {
                     checked.push_str(&note);
                 }
             }
+            let outcome = a.outcome.as_str();
+            let remaining = if a.outcome == ReportOutcome::Partial {
+                a.remaining.as_deref().map(str::trim)
+            } else { None };
             let mut summary = format!("{}\n\n## Verification\n{}", a.summary, a.verification);
             if !checked.is_empty() { summary.push_str(&format!("\n\n{checked}")); }
+            let mut body = format!("Outcome: {outcome}");
+            if a.outcome == ReportOutcome::Partial {
+                body.push_str(&format!("\nRemaining: {}", remaining.unwrap_or_default()));
+            }
+            body.push_str(&format!("\n\n{summary}"));
             {
                 let mut connection = c.db();
                 let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -149,6 +189,11 @@ impl BusServer {
                 if count_unread(&db, &self.me, &UnreadFilter { kind: Some("task_amended"), task_id: Some(t.id), ..Default::default() })? > 0 {
                     return Ok(fail("Not reported: the lead updated the task while the check was running. Call get_task to read the updates, apply them, then call report_done again."));
                 }
+                // Checks may have changed tracked files; no_change must still describe the saved snapshot.
+                if a.outcome == ReportOutcome::NoChange {
+                    let worker = get_agent(&db, &self.me)?;
+                    validate_report_outcome(&current, &a, worker.as_ref().and_then(|w| w.worktree.as_deref()).map(Path::new))?;
+                }
                 if current.kind.as_deref() == Some("plan") {
                     let worker = get_agent(&db, &self.me)?.ok_or_else(|| anyhow::anyhow!("No worker named '{}'.", self.me))?;
                     anyhow::ensure!(worker.current_task == Some(t.id), "Task #{} is not your current planner task.", t.id);
@@ -156,8 +201,8 @@ impl BusServer {
                         return Ok(fail("Plan not reported: you must not modify, create or delete files. Your changes were discarded back to the plan snapshot. Call report_done again without editing files."));
                     }
                 }
-                update_task(&db, t.id, &TaskUpdate { status: Some(TaskStatus::Done), summary: Some(Some(summary.clone())), ..Default::default() })?;
-                post_message(&db, &NewMessage { from: &self.me, to: LEAD, kind: "task_done", task_id: Some(t.id), body: &summary })?;
+                update_task(&db, t.id, &TaskUpdate { status: Some(TaskStatus::Done), summary: Some(Some(summary.clone())), stop_reason: Some(Some(outcome.into())), stop_detail: Some(remaining.map(str::to_owned)), ..Default::default() })?;
+                post_message(&db, &NewMessage { from: &self.me, to: LEAD, kind: "task_done", task_id: Some(t.id), body: &body })?;
                 db.commit()?;
             }
             deliver(LEAD).await?;
@@ -221,11 +266,109 @@ impl BusServer {
             }
             {
                 let db = c.db();
-                update_task(&db, t.id, &TaskUpdate { status: Some(TaskStatus::Blocked), ..Default::default() })?;
-                post_message(&db, &NewMessage { from: &self.me, to: LEAD, kind: "task_blocked", task_id: Some(t.id), body: &a.question })?;
+                update_task(&db, t.id, &TaskUpdate { status: Some(TaskStatus::Blocked), stop_reason: Some(Some(format!("blocked:{}", a.reason.as_str()))), stop_detail: Some(None), ..Default::default() })?;
+                post_message(&db, &NewMessage { from: &self.me, to: LEAD, kind: "task_blocked", task_id: Some(t.id), body: &format!("Reason: {}\n\n{}", a.reason.as_str(), a.question) })?;
             }
             deliver(LEAD).await?;
             Ok(text("Your question was sent to the lead. Stop and wait for the answer: [agent-bus] → read_inbox."))
         }).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infra::{
+        git,
+        shell::{must, RunOptions},
+    };
+    use std::fs;
+
+    #[test]
+    fn outcomes_validate_remaining_and_compare_snapshots_without_changing_the_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        must(
+            "git",
+            &["init", "-q", "-b", "main"],
+            &RunOptions {
+                cwd: Some(&repo),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fs::write(repo.join("app"), "base\n").unwrap();
+        fs::write(repo.join(".gitignore"), "ignored/\n").unwrap();
+        git::commit_all(&repo, "base").unwrap();
+        let db = open_db(&tmp.path().join("bus")).unwrap();
+        let id = create_task(
+            &db,
+            &NewTask {
+                title: "Example",
+                brief: "Instructions",
+                worker: "codex-1",
+                base: &git::head(&repo).unwrap(),
+                acceptance: None,
+            },
+        )
+        .unwrap();
+        let mut task = get_task(&db, id).unwrap().unwrap();
+        let mut report: ReportDone = serde_json::from_value(serde_json::json!({"task_id":id,"summary":"Investigated the task","verification":"Inspected the repository"})).unwrap();
+        assert!(report.outcome == ReportOutcome::Completed);
+        validate_report_outcome(&task, &report, None).unwrap();
+        report.outcome = ReportOutcome::Partial;
+        for remaining in [
+            None,
+            Some(""),
+            Some("         "),
+            Some("too short"),
+            Some("  too short  "),
+        ] {
+            report.remaining = remaining.map(str::to_owned);
+            assert!(validate_report_outcome(&task, &report, None)
+                .unwrap_err()
+                .to_string()
+                .contains("partial requires remaining"));
+            assert_eq!(
+                get_task(&db, id).unwrap().unwrap().status,
+                TaskStatus::Assigned
+            );
+        }
+        report.remaining = Some("More tests are needed before completion.".into());
+        validate_report_outcome(&task, &report, None).unwrap();
+        task.kind = Some("plan".into());
+        validate_report_outcome(&task, &report, None).unwrap();
+        report.outcome = ReportOutcome::NoChange;
+        assert!(validate_report_outcome(&task, &report, None)
+            .unwrap_err()
+            .to_string()
+            .contains("planner tasks"));
+        for kind in [None, Some("test".into())] {
+            task.kind = kind;
+            fs::create_dir_all(repo.join("ignored")).unwrap();
+            fs::write(repo.join("ignored/build"), "ignored output").unwrap();
+            let index = fs::read(repo.join(".git/index")).unwrap();
+            validate_report_outcome(&task, &report, Some(&repo)).unwrap();
+            assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
+            for file in ["app", "new"] {
+                fs::write(repo.join(file), "changed\n").unwrap();
+                assert!(validate_report_outcome(&task, &report, Some(&repo))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("worktree differs from base_commit"));
+                assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
+                if file == "app" {
+                    fs::write(repo.join(file), "base\n").unwrap();
+                } else {
+                    fs::remove_file(repo.join(file)).unwrap();
+                }
+            }
+        }
+        // Even a clean worktree is a change if the worker committed beyond the task base.
+        fs::write(repo.join("app"), "committed change\n").unwrap();
+        git::commit_all(&repo, "worker commit").unwrap();
+        assert!(git::is_clean(&repo).unwrap());
+        assert!(validate_report_outcome(&task, &report, Some(&repo)).is_err());
     }
 }

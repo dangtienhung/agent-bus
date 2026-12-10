@@ -81,6 +81,7 @@ Keep titles short. Never put secrets (tokens, passwords, .env values) in a brief
 - `get_task_diff` lists the changed files; request the patches you need with `files`. Read files and run tests,
   typecheck and lint **inside the task's worktree** (the path is in the result).
 - Check each `acceptance` item against the diff and required `verification` (commands run and last output lines).
+  Check the stop reason: partial outcomes include remaining work; request changes or delegate the rest, and read blocked reasons (`question`, `environment`, `scope`) before responding.
   Do not trust claims without output. `report_done` runs the configured project check first: failures refuse it;
   timeouts do not block review, and the check runs again at approval.
 - Check correctness, edge cases, error handling, security, consistency, tests and stray files; inspect overlap warnings.

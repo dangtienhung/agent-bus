@@ -121,6 +121,8 @@ pub async fn cancel_task(t: &Task, reason: &str) -> anyhow::Result<String> {
             t.id,
             &TaskUpdate {
                 status: Some(TaskStatus::Cancelled),
+                stop_reason: Some(Some("cancelled".into())),
+                stop_detail: Some(None),
                 ..Default::default()
             },
         )?;

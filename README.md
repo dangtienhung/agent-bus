@@ -367,6 +367,8 @@ Each new session writes resolved values, including empty defaults for removed pl
 |---|---|---|
 | `delegate_task`, `wait_for_tasks`, `get_task_diff`, `request_review`, `request_changes`, `approve_task`, `amend_task`, `cancel_task`, `peek_worker`, `restart_worker`, `stop_worker`, `finish_run` | `get_task`, `report_done`, `report_review`, `report_blocked` | `send_message`, `read_inbox`, `list_status` |
 
+`report_done.outcome` is `completed` (default), `partial` (requires `remaining` explaining what is unfinished and why, at least 10 characters), or `no_change` (already satisfied / not reproducible, with no file changes from the task base; refused for planners). `report_blocked.reason` is `question` (default), `environment` (a tool/dependency/permission/network failure the worker cannot fix), or `scope` (work outside the brief or a contradiction with the code). Stop reasons appear in task messages, diffs, status/progress and run reports; approving a partial outcome includes a reminder of the remaining work.
+
 `delegate_task` accepts `agent: "codex"`, `agent: "claude"` or `agent: "gemini"`. If `worker` names an existing worker and `agent` is omitted, that worker's kind is used; if both are provided, they must match. When neither is supplied, `roles.implementer` sets the default worker kind (Codex when unset). `roles.reviewer` sets the default kind for `request_review` when `agent` and `worker` are omitted. All kinds share the worker limit: if idle workers of another kind occupy all slots, the response includes `worker slots are used`; stop one with `stop_worker` or delegate to its kind.
 
 An `acceptance` list can mix plain text and commands:

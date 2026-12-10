@@ -165,10 +165,10 @@ fn validate_input(schema: &Value, value: &Value, tool: &str) -> anyhow::Result<(
         "peek_worker" => &["worker", "lines"],
         "restart_worker" => &["worker", "codex_args"],
         "stop_worker" => &["worker", "remove_worktree"],
-        "report_done" => &["task_id", "summary", "verification"],
+        "report_done" => &["task_id", "summary", "verification", "outcome", "remaining"],
         "request_review" => &["task_id", "focus", "agent", "worker"],
         "report_review" => &["verdict", "summary", "findings", "verification"],
-        "report_blocked" => &["task_id", "question"],
+        "report_blocked" => &["task_id", "question", "reason"],
         "send_message" => &["to", "text", "task_id"],
         _ => &[],
     };
@@ -607,6 +607,32 @@ mod tests {
             0
         );
 
+        // Invalid partial outcomes are refused before the deliberately slow project check.
+        for remaining in [None, Some(""), Some("too short"), Some("          ")] {
+            let mut arguments = json!({"task_id":id,"summary":"Part of the implementation is done","verification":"Inspected the code","outcome":"partial"});
+            if let Some(remaining) = remaining {
+                arguments["remaining"] = json!(remaining);
+            }
+            let start = Instant::now();
+            let result = worker
+                .call_tool(
+                    request("report_done", arguments),
+                    context(CancellationToken::new()),
+                )
+                .await
+                .unwrap();
+            let (message, error) = body(result);
+            assert!(
+                error && message.contains("partial requires remaining"),
+                "{message}"
+            );
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert_eq!(
+                get_task(&db, id).unwrap().unwrap().status,
+                TaskStatus::InProgress
+            );
+        }
+
         // A configured project check yields to other requests and cancellation commits nothing.
         let token = CancellationToken::new();
         let cancel = token.clone();
@@ -642,6 +668,89 @@ mod tests {
             get_task(&db, done).unwrap().unwrap().status,
             TaskStatus::Done
         );
+        // Blocker categories persist, and both lead resumption paths clear the previous stop.
+        for reason in ["question", "environment", "scope"] {
+            let result = worker.call_tool(request("report_blocked", json!({"task_id":id,"question":"Need the lead to resolve this blocker","reason":reason})), context(CancellationToken::new())).await.unwrap();
+            assert!(!body(result).1);
+            let task = get_task(&db, id).unwrap().unwrap();
+            assert_eq!(
+                task.stop_reason.as_deref(),
+                Some(format!("blocked:{reason}").as_str())
+            );
+            assert_eq!(task.status, TaskStatus::Blocked);
+            let messages = read_inbox(&db, LEAD).unwrap();
+            assert!(messages.iter().any(|message| message.kind == "task_blocked"
+                && message.body.starts_with(&format!("Reason: {reason}\n"))));
+            let result = lead.call_tool(request("send_message", json!({"to":"codex-1","task_id":id,"text":"The blocker is resolved; continue."})), context(CancellationToken::new())).await.unwrap();
+            assert!(!body(result).1);
+            let task = get_task(&db, id).unwrap().unwrap();
+            assert_eq!(task.status, TaskStatus::InProgress);
+            assert!(task.stop_reason.is_none() && task.stop_detail.is_none());
+        }
+        // A lead answer without task_id leaves the task blocked until get_task resumes it.
+        update_task(
+            &db,
+            id,
+            &TaskUpdate {
+                status: Some(TaskStatus::Blocked),
+                stop_reason: Some(Some("blocked:question".into())),
+                stop_detail: Some(Some("Previous stop detail".into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let result = lead
+            .call_tool(
+                request(
+                    "send_message",
+                    json!({"to":"codex-1","text":"The blocker is resolved; continue."}),
+                ),
+                context(CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        assert!(!body(result).1);
+        assert_eq!(
+            get_task(&db, id).unwrap().unwrap().status,
+            TaskStatus::Blocked
+        );
+        let result = worker
+            .call_tool(
+                request("get_task", json!({})),
+                context(CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        assert!(!body(result).1);
+        let task = get_task(&db, id).unwrap().unwrap();
+        assert_eq!(task.status, TaskStatus::InProgress);
+        assert!(task.stop_reason.is_none() && task.stop_detail.is_none());
+        update_task(
+            &db,
+            id,
+            &TaskUpdate {
+                kind: Some("plan".into()),
+                status: Some(TaskStatus::Done),
+                stop_reason: Some(Some("partial".into())),
+                stop_detail: Some(Some("A second investigation is needed.".into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let result = lead
+            .call_tool(
+                request(
+                    "request_changes",
+                    json!({"task_id":id,"feedback":"Complete the second investigation."}),
+                ),
+                context(CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        assert!(!body(result).1);
+        let task = get_task(&db, id).unwrap().unwrap();
+        assert_eq!(task.status, TaskStatus::ChangesRequested);
+        assert!(task.stop_reason.is_none() && task.stop_detail.is_none());
         running.cancel().await.unwrap();
     }
 }

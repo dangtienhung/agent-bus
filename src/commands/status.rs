@@ -117,7 +117,7 @@ pub fn status() -> anyhow::Result<()> {
         println!(
             "  #{:3} {:18} {:10} r{}  {}",
             t.id.to_string(),
-            t.status.as_str(),
+            t.status_with_reason(),
             t.worker,
             t.review_round,
             t.title
