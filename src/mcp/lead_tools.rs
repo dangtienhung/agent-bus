@@ -9,7 +9,7 @@ use crate::{
         context::ctx,
         db::*,
         delivery::{deliver, LEAD},
-        tasks::cancel_task,
+        tasks::{cancel_task, TaskRole},
         workers::*,
     },
     infra::{
@@ -117,7 +117,7 @@ fn overlap_tasks(db: &Db, task_id: i64) -> anyhow::Result<Vec<OverlapTask>> {
             ..Default::default()
         },
     )? {
-        if other.id == task_id {
+        if other.id == task_id || other.kind.as_deref() == Some("plan") {
             continue;
         }
         let Some(worktree) = get_agent(db, &other.worker)
@@ -166,6 +166,41 @@ fn default_worker_kind(implementer: Option<&str>) -> AgentKind {
     implementer
         .and_then(|value| AgentKind::parse(value).ok())
         .unwrap_or(AgentKind::Codex)
+}
+
+fn delegated_kind(
+    db: &Db,
+    role: TaskRole,
+    requested: Option<AgentKind>,
+    worker: Option<&str>,
+) -> anyhow::Result<AgentKind> {
+    if let Some(kind) = requested {
+        return Ok(kind);
+    }
+    if let Some(name) = worker.filter(|name| !name.is_empty()) {
+        let worker =
+            get_agent(db, name)?.ok_or_else(|| anyhow::anyhow!("No worker named '{name}'."))?;
+        return AgentKind::parse(worker.kind.as_deref().unwrap_or("codex"));
+    }
+    let configured = get_meta(db, role.meta_key())?.filter(|kind| !kind.is_empty());
+    Ok(default_worker_kind(
+        configured.or(get_meta(db, "role_implementer")?).as_deref(),
+    ))
+}
+
+fn delegated_brief(role: TaskRole, brief: &str, criteria: &[Criterion]) -> String {
+    let rules = match role {
+        TaskRole::Planner => crate::prompts::worker::PLANNER_RULES,
+        TaskRole::Tester => crate::prompts::worker::TESTER_RULES,
+        TaskRole::Implementer => "",
+    };
+    format!(
+        "{}{}{}{}",
+        rules,
+        if rules.is_empty() { "" } else { "\n\n" },
+        brief,
+        acceptance_section("## Acceptance criteria", criteria)
+    )
 }
 
 fn review_brief(
@@ -231,28 +266,39 @@ impl BusServer {
                 .filter(|s| !s.is_empty())
                 .map(AgentKind::parse)
                 .transpose()?;
+            let role = TaskRole::parse(a.role.as_deref())?;
+            role.validate_acceptance(a.acceptance.as_deref().unwrap_or_default())?;
             let c = ctx()?;
-            let kind = match requested_kind {
-                Some(kind) => kind,
-                None if a.worker.as_deref().is_none_or(str::is_empty) => {
-                    default_worker_kind(get_meta(&c.db(), "role_implementer")?.as_deref())
-                }
-                None => AgentKind::Codex,
-            };
+            let kind = delegated_kind(&c.db(), role, requested_kind, a.worker.as_deref())?;
             let (agent_name, base, launch) =
                 select_worker(kind, requested_kind, a.worker.as_ref(), None)?;
-            let brief = format!(
-                "{}{}",
-                a.brief,
-                acceptance_section(
-                    "## Acceptance criteria",
-                    a.acceptance.as_deref().unwrap_or_default()
+            let planner = if role == TaskRole::Planner {
+                Some(
+                    get_agent(&c.db(), &agent_name)?
+                        .ok_or_else(|| anyhow::anyhow!("No worker named '{agent_name}'."))?,
                 )
-            );
-            let id = {
-                let db = c.db();
+            } else {
+                None
+            };
+            let base = if planner.is_some() {
+                rev_parse(&c.root, &format!("refs/heads/{}", c.main_branch))?
+            } else {
+                base
+            };
+            let tree = if let Some(planner) = &planner {
+                let tree = tree_at(&c.root, &base)?;
+                prepare_review_worktree(planner, &base)?;
+                Some(tree)
+            } else {
+                None
+            };
+            let brief =
+                delegated_brief(role, &a.brief, a.acceptance.as_deref().unwrap_or_default());
+            let created = (|| -> anyhow::Result<i64> {
+                let mut db = c.db();
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 let id = create_task(
-                    &db,
+                    &tx,
                     &NewTask {
                         title: &a.title,
                         brief: &brief,
@@ -261,8 +307,33 @@ impl BusServer {
                         base: &base,
                     },
                 )?;
-                set_current_task(&db, &agent_name, Some(id))?;
-                id
+                update_task(
+                    &tx,
+                    id,
+                    &TaskUpdate {
+                        kind: role.kind().map(str::to_owned),
+                        reviewed_tree: tree,
+                        ..Default::default()
+                    },
+                )?;
+                set_current_task(&tx, &agent_name, Some(id))?;
+                tx.commit()?;
+                Ok(id)
+            })();
+            let id = match created {
+                Ok(id) => id,
+                Err(error) => {
+                    if let Some(planner) = &planner {
+                        restore_review_worktree(planner, &base)?;
+                    }
+                    if !launch.is_empty() {
+                        stop_worker(&agent_name, launch == " (new worker)")?;
+                    }
+                    if launch == " (new worker)" {
+                        crate::core::adapters::remove_launch_files(&c.dir, &agent_name)?;
+                    }
+                    return Err(error);
+                }
             };
             assign_worker(&agent_name, id, &a.title, launch).await?;
             let agent = get_agent(&c.db(), &agent_name)?
@@ -446,6 +517,13 @@ impl BusServer {
         safe(async {
             let c = ctx()?;
             let t = require_task(a.task_id)?;
+            if t.kind.as_deref() == Some("plan") {
+                return Ok(text(format!("Task #{} \"{}\": worker {}, status {}, round {}\nPlanner tasks are read-only; no diff or merge check.\n\nPlan:\n{}{}",
+                    t.id, t.title, t.worker, t.status.as_str(), t.review_round,
+                    t.summary.as_deref().unwrap_or("(not reported yet)"),
+                    acceptance_section("Acceptance criteria", &crate::core::acceptance::parse(t.acceptance.as_deref())?))));
+            }
+
             let w = get_agent(&c.db(), &t.worker)?;
             let worktree = w
                 .as_ref()
@@ -549,6 +627,8 @@ impl BusServer {
             let c = ctx()?;
             let t = require_task(a.task_id)?;
             crate::core::reviews::require_lead_implementation_task(&t)?;
+            anyhow::ensure!(t.kind.as_deref() != Some("plan") || !a.update_base,
+                "Planner tasks cannot use update_base; their worktree stays at the plan snapshot.");
             if ![TaskStatus::Done, TaskStatus::Blocked].contains(&t.status) {
                 return Ok(fail(format!(
                     "Task #{} is {}; changes can only be requested on a done or blocked task.",
@@ -570,9 +650,9 @@ impl BusServer {
                 .as_ref()
                 .and_then(|w| w.worktree.as_deref())
                 .filter(|s| !s.is_empty());
-            let mut review_tree = worktree
-                .map(|dir| snapshot_tree(Path::new(dir)))
-                .transpose()?;
+            let mut review_tree = if t.kind.as_deref() == Some("plan") { None } else {
+                worktree.map(|dir| snapshot_tree(Path::new(dir))).transpose()?
+            };
             let mut base = t.base_commit.clone();
             let mut moved = String::new();
             if a.update_base {
@@ -696,6 +776,18 @@ impl BusServer {
                     t.id,
                     t.status.as_str()
                 )));
+            }
+            if t.kind.as_deref() == Some("plan") {
+                let (plan, restore_error) = crate::core::tasks::accept_plan(&c.db(), t.id, &c.root)?;
+                let mut note = format!("Plan for task #{} accepted (approved). Nothing was merged.", plan.id);
+                if let Some(error) = restore_error {
+                    note.push_str(&format!("\nPlan accepted, but restoring {}'s worktree failed: {error}. Check it before reusing the worker.", plan.worker));
+                }
+                if let Err(error) = crate::core::reviews::append(&c.dir, &plan, "approved", plan.review_round,
+                    a.rationale.as_deref().unwrap_or_default(), Some(("none", false))) {
+                    note.push_str(&format!("\nPlan accepted, but writing the review decision log failed: {error}."));
+                }
+                return Ok(text(note));
             }
             if a.merge {
                 let branch = current_branch(&c.root);
@@ -1107,6 +1199,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delegated_roles_choose_agent_then_worker_then_role_then_implementer_then_codex() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(dir.path()).unwrap();
+        db.execute("INSERT INTO agents(name,role,kind) VALUES('gemini-1','worker','gemini'),('claude-1','worker','claude'),('legacy','worker',NULL)", []).unwrap();
+        for role in [TaskRole::Implementer, TaskRole::Planner, TaskRole::Tester] {
+            assert_eq!(
+                delegated_kind(&db, role, None, None).unwrap(),
+                AgentKind::Codex
+            );
+        }
+        set_meta(&db, "role_implementer", "claude").unwrap();
+        for role in [TaskRole::Planner, TaskRole::Tester] {
+            assert_eq!(
+                delegated_kind(&db, role, None, None).unwrap(),
+                AgentKind::Claude
+            );
+            set_meta(&db, role.meta_key(), "gemini").unwrap();
+            assert_eq!(
+                delegated_kind(&db, role, None, None).unwrap(),
+                AgentKind::Gemini
+            );
+            assert_eq!(
+                delegated_kind(&db, role, None, Some("claude-1")).unwrap(),
+                AgentKind::Claude
+            );
+            assert_eq!(
+                delegated_kind(&db, role, None, Some("legacy")).unwrap(),
+                AgentKind::Codex
+            );
+            assert_eq!(
+                delegated_kind(&db, role, Some(AgentKind::Codex), Some("gemini-1")).unwrap(),
+                AgentKind::Codex
+            );
+            set_meta(&db, role.meta_key(), "").unwrap();
+            assert_eq!(
+                delegated_kind(&db, role, None, Some("")).unwrap(),
+                AgentKind::Claude
+            );
+        }
+        assert_eq!(
+            delegated_kind(&db, TaskRole::Implementer, None, Some("gemini-1")).unwrap(),
+            AgentKind::Gemini
+        );
+        assert!(delegated_kind(&db, TaskRole::Planner, None, Some("missing")).is_err());
+    }
+
+    #[test]
+    fn delegated_briefs_prefix_roles_and_keep_implementation_text_unchanged() {
+        let brief = "Investigate or test subtraction.";
+        assert_eq!(delegated_brief(TaskRole::Implementer, brief, &[]), brief);
+        for (role, rules) in [
+            (TaskRole::Planner, crate::prompts::worker::PLANNER_RULES),
+            (TaskRole::Tester, crate::prompts::worker::TESTER_RULES),
+        ] {
+            let result = delegated_brief(role, brief, &["No production changes".into()]);
+            assert!(result.starts_with(rules));
+            assert!(result.contains(brief));
+            assert!(result.ends_with("1. No production changes"));
+        }
+        assert!(crate::prompts::worker::TESTER_RULES
+            .contains("leave that test out or mark it ignored/skipped"));
+        assert!(crate::prompts::worker::PLANNER_RULES
+            .contains("dependencies and a suggested agent kind"));
+    }
+
+    #[test]
     fn default_worker_kind_uses_implementer_or_falls_back_to_codex() {
         for value in [None, Some(""), Some("invalid"), Some("codex")] {
             assert_eq!(default_worker_kind(value), AgentKind::Codex);
@@ -1245,6 +1403,16 @@ mod tests {
             task(worker, &base, TaskStatus::InProgress);
         }
         task("codex-2", "invalid-base", TaskStatus::InProgress);
+        let planner = task("codex-2", &base, TaskStatus::InProgress);
+        update_task(
+            &db,
+            planner.id,
+            &TaskUpdate {
+                kind: Some("plan".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let files = ["shared.txt", "deleted.txt", "new.txt", "current-only.txt"].map(str::to_owned);
         let others = overlap_tasks(&db, current.id).unwrap();
         drop(db); // Git checks only need owned metadata, even after the connection is closed.

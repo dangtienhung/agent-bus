@@ -38,8 +38,9 @@ impl BusServer {
                 mark_task_notices_read(&db, &self.me, t.id)?;
                 (count_unread(&db, &self.me, &UnreadFilter::default())?, task_messages(&db, &self.me, "task_amended", t.id)?)
             };
-            let location = if t.kind.as_deref() == Some("review") {
-                format!("Worktree: {} (detached at review snapshot {})", nullable(a.worktree.as_deref()), t.base_commit.chars().take(10).collect::<String>())
+            let location = if t.is_read_only() {
+                let label = if t.kind.as_deref() == Some("plan") { "plan" } else { "review" };
+                format!("Worktree: {} (detached at {label} snapshot {})", nullable(a.worktree.as_deref()), t.base_commit.chars().take(10).collect::<String>())
             } else {
                 format!("Worktree: {} (branch {})", nullable(a.worktree.as_deref()), nullable(a.branch.as_deref()))
             };
@@ -81,7 +82,7 @@ impl BusServer {
                 }
             }
             let mut checked = String::new();
-            if !c.check_cmd.is_empty() {
+            if t.kind.as_deref() != Some("plan") && !c.check_cmd.is_empty() {
                 let worker = get_agent(&c.db(), &self.me)?
                     .ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", self.me))?;
                 let worktree = worker.worktree.as_deref()
@@ -111,7 +112,7 @@ impl BusServer {
                     checked = format!("Bus check `{}` passed in {} s.", c.check_cmd, start.elapsed().as_secs());
                 }
             }
-            {
+            if t.kind.as_deref() != Some("plan") {
                 use crate::core::acceptance::{self, Failure};
                 let criteria = acceptance::parse(t.acceptance.as_deref())?;
                 if criteria.iter().any(|criterion| matches!(criterion, Criterion::Command { cmd: Some(_), .. })) {
@@ -138,7 +139,8 @@ impl BusServer {
             let mut summary = format!("{}\n\n## Verification\n{}", a.summary, a.verification);
             if !checked.is_empty() { summary.push_str(&format!("\n\n{checked}")); }
             {
-                let db = c.db();
+                let mut connection = c.db();
+                let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 // The lead can cancel the task or amend it while the check is running.
                 let current = get_task(&db, t.id)?.ok_or_else(|| anyhow::anyhow!("No task #{}.", t.id))?;
                 if !WORKING_TASK_STATUSES.contains(&current.status) {
@@ -147,8 +149,16 @@ impl BusServer {
                 if count_unread(&db, &self.me, &UnreadFilter { kind: Some("task_amended"), task_id: Some(t.id), ..Default::default() })? > 0 {
                     return Ok(fail("Not reported: the lead updated the task while the check was running. Call get_task to read the updates, apply them, then call report_done again."));
                 }
+                if current.kind.as_deref() == Some("plan") {
+                    let worker = get_agent(&db, &self.me)?.ok_or_else(|| anyhow::anyhow!("No worker named '{}'.", self.me))?;
+                    anyhow::ensure!(worker.current_task == Some(t.id), "Task #{} is not your current planner task.", t.id);
+                    if !crate::core::workers::review_is_unchanged(&worker, &current)? {
+                        return Ok(fail("Plan not reported: you must not modify, create or delete files. Your changes were discarded back to the plan snapshot. Call report_done again without editing files."));
+                    }
+                }
                 update_task(&db, t.id, &TaskUpdate { status: Some(TaskStatus::Done), summary: Some(Some(summary.clone())), ..Default::default() })?;
                 post_message(&db, &NewMessage { from: &self.me, to: LEAD, kind: "task_done", task_id: Some(t.id), body: &summary })?;
+                db.commit()?;
             }
             deliver(LEAD).await?;
             Ok(text(format!("The lead has been told. Stop and wait: the lead will review and may send \

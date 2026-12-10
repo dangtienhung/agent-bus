@@ -5,6 +5,7 @@ pub fn worker_start_prompt(name: &str) -> String {
 }
 
 pub const WORKER_RULES: &str = r#"Rules for workers:
+- Planner tasks are read-only: do not modify, create or delete files (ignored build output is fine); end with report_done whose summary is the plan. The bus skips project checks for planner reports.
 - Review tasks are read-only: do not modify, create or delete files (ignored build output is fine); end with report_review.
 - Work only inside your current directory (your own git worktree). Do not touch other worktrees.
 - Do NOT git commit, merge, push or switch branches: the lead reviews your uncommitted changes and commits them.
@@ -17,3 +18,7 @@ pub const WORKER_RULES: &str = r#"Rules for workers:
   (for task / review feedback) or `read_inbox` (for chat messages).
 - An "[agent-bus] ..." message can also arrive while you are working: the lead changed or cancelled your task, or
   answered you. Call the tool it names right away, then continue with the updated task (or stop, if cancelled)."#;
+
+pub const PLANNER_RULES: &str = "Planner task: read-only investigation. Do not modify, create or delete files; ignored build output is fine. Investigate the code and end with report_done. Its summary must contain: the goal restated; ordered tasks, each with a title, files to change, what to do, 3–6 acceptance criteria (include a shell command where one can verify it), dependencies and a suggested agent kind (codex, claude or gemini); risks and open questions.";
+
+pub const TESTER_RULES: &str = "Tester task: write or extend automated tests for the behaviour and acceptance criteria described. Do not change production (non-test) code. If a test exposes a production bug, do not fix the production code: leave that test out or mark it ignored/skipped using the project's convention, and describe the bug precisely in report_done.";

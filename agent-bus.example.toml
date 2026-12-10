@@ -13,6 +13,8 @@ safe = false            # true enables permission prompts and worker sandboxing
 [roles]
 implementer = "codex"    # codex | claude | gemini, for normal tasks
 reviewer = "claude"      # codex | claude | gemini, for review tasks
+# planner = "gemini"    # Read-only planning; defaults to implementer when unset
+# tester = "codex"      # Tests only; defaults to implementer when unset
 
 # Explicit args replace the permission defaults, including in safe mode.
 [agents.codex]

@@ -138,6 +138,12 @@ pub struct Message {
     pub read_at: Option<String>,
 }
 
+impl Task {
+    pub fn is_read_only(&self) -> bool {
+        matches!(self.kind.as_deref(), Some("review" | "plan"))
+    }
+}
+
 #[derive(Default)]
 pub struct TaskQuery<'a> {
     pub statuses: &'a [TaskStatus],

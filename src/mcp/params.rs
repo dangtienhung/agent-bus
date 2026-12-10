@@ -66,7 +66,7 @@ pub const APPROVE_TASK_DESCRIPTION: &str =
     worker's changes on its branch and (by default) merge into the main branch. \
     When the main branch moved, the changes are first moved onto it, so the \
     checks run on the result that is merged. Refuses when a check fails or the \
-    merge would conflict.";
+    merge would conflict. Planner approval accepts the plan without checks, commits or merging.";
 
 #[derive(Deserialize, JsonSchema)]
 pub struct CancelTask {
@@ -89,7 +89,13 @@ pub const CANCEL_TASK_DESCRIPTION: &str =
 pub struct DelegateTask {
     #[serde(default)]
     #[schemars(
-        description = "Worker agent for this task: codex, claude or gemini. Defaults to the session's implementer role (codex unless agent-bus.toml sets roles.implementer). Reuses an idle worker of that kind or starts a new one.",
+        description = "Task role: implementer (default), planner (read-only plan via report_done), or tester (tests only, normal implementation lifecycle).",
+        with = "String"
+    )]
+    pub role: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Worker agent for this task: codex, claude or gemini. Defaults to the named worker kind, then roles.<role>, roles.implementer, or codex. Reuses an idle worker of that kind or starts a new one.",
         with = "String"
     )]
     pub agent: Option<String>,
@@ -112,7 +118,7 @@ pub struct DelegateTask {
 }
 
 pub const DELEGATE_TASK_DESCRIPTION: &str =
-    "Assign a self-contained task to a worker. Omit `worker` to reuse an \
+    "Assign a self-contained implementation, read-only planning, or tests-only task to a worker. Omit `worker` to reuse an \
     idle worker, revive a stopped clean worker or spawn a new one (new tmux pane + git worktree). The worker \
     cannot see your conversation: include goal, files, constraints, acceptance \
     criteria and how to test.";
@@ -170,7 +176,7 @@ pub const GET_TASK_DIFF_DESCRIPTION: &str =
     line counts; small diffs come inline, larger ones only as the list: then \
     call again with `files` for the patches you need. After request_changes, \
     the default scope shows only what changed since your last review; use scope \
-    'full' for everything since the task began.";
+    'full' for everything since the task began. Planner tasks show their plan summary with no diff or merge check.";
 
 #[derive(Deserialize, JsonSchema)]
 pub struct ListStatus {}
@@ -221,7 +227,7 @@ pub struct ReportDone {
 pub const REPORT_DONE_DESCRIPTION: &str =
     "Tell the lead you finished the task. Include files changed, key decisions, \
     open issues, and verification with the exact commands run and their last output lines. \
-    Runs the project check before reporting; fix failures and call report_done again.";
+    Runs the project check before reporting; fix failures and call report_done again. Planner tasks skip checks and report a read-only plan in summary.";
 
 #[derive(Deserialize, JsonSchema)]
 pub struct RequestChanges {
@@ -243,7 +249,7 @@ pub const REQUEST_CHANGES_DESCRIPTION: &str =
     and numbered. With update_base, the bus first moves the worker's changes \
     onto the latest main branch (when get_task_diff reports a conflict); \
     conflicting files get conflict markers and the worker is told to resolve \
-    them. A call with update_base does not use a review round.";
+    them. A call with update_base does not use a review round. Planner tasks allow feedback but refuse update_base.";
 
 #[derive(Deserialize, JsonSchema)]
 pub struct SendMessage {
