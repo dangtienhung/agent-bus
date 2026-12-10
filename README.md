@@ -3,9 +3,9 @@
 [![CI](https://github.com/dangtienhung/agent-bus/actions/workflows/ci.yml/badge.svg)](https://github.com/dangtienhung/agent-bus/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Claude Code leads. Codex CLI, Claude Code or Gemini CLI workers write the code.** Watch every agent's terminal live.
+**Claude Code leads by default; Codex CLI or Gemini CLI can lead too. Codex CLI, Claude Code or Gemini CLI workers write the code.** Watch every agent's terminal live.
 
-agent-bus is a Rust CLI distributed as a single binary that runs a coding team in tmux. You type a request; Claude plans the work, delegates to workers in separate git worktrees, reviews every diff, requests fixes and merges approved changes into your local branch. Workers use Codex by default; the lead can select Claude Code or Gemini CLI per task.
+agent-bus is a Rust CLI distributed as a single binary that runs a coding team in tmux. You type a request; the lead (Claude Code unless you pick [another lead](#choosing-the-lead)) plans the work, delegates to workers in separate git worktrees, reviews every diff, requests fixes and merges approved changes into your local branch. Workers use Codex by default; the lead can select Claude Code or Gemini CLI per task.
 
 > **Status: early MVP.** The full flow is covered by an end-to-end test with real tmux, git and MCP, but with fake agents. See [Limitations](#limitations).
 
@@ -84,9 +84,9 @@ In a Claude session without agent-bus, the skill only tells you to run `agent-bu
 |---|---|---|
 | tmux | Live terminal panes for the lead and workers | `brew install tmux` / `apt install tmux` |
 | git ≥ 2.38 | Isolated worktrees, conflict checks and merges | `brew install git` / `apt install git` |
-| Gemini CLI | Optional coding and review workers | [Gemini CLI](https://geminicli.com/), signed in |
-| Claude Code | Lead agent for planning, delegation and review; optional coding workers | [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code), signed in |
-| Codex CLI | Coding workers | [Install Codex](https://github.com/openai/codex#installation), then `codex login`; tested with Codex 0.174 |
+| Gemini CLI | Optional coding and review workers; optional lead (`--lead gemini`) | [Gemini CLI](https://geminicli.com/), signed in |
+| Claude Code | Default lead agent for planning, delegation and review; optional coding workers | [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code), signed in |
+| Codex CLI | Coding workers; optional lead (`--lead codex`) | [Install Codex](https://github.com/openai/codex#installation), then `codex login`; tested with Codex 0.174 |
 
 Runs on **macOS and Linux**. On Windows, use **WSL**.
 
@@ -110,7 +110,7 @@ Start from a git repository with at least one commit and a branch checked out:
 cd your-project && agent-bus up
 ```
 
-The Claude lead opens full width in the `lead` window. Workers start in a background `workers` window, tiled together, so delegation keeps your view on the lead. Press F2 to toggle between the windows, or run `agent-bus view` from another terminal. Type a request into the lead pane:
+The lead (Claude unless you chose [another lead](#choosing-the-lead)) opens full width in the `lead` window. Workers start in a background `workers` window, tiled together, so delegation keeps your view on the lead. Press F2 to toggle between the windows, or run `agent-bus view` from another terminal. Type a request into the lead pane:
 
 > Add CRUD API routes for the orders table (Next.js route handlers + Prisma), with validation and tests. Split it between 2 workers.
 
@@ -129,6 +129,22 @@ bash scripts/demo.sh --safe           # other flags go to agent-bus up
 ```
 
 If `claude` is a shell alias or function, the script looks for the real binary. Set `AGENT_BUS_CLAUDE_BIN=/path/to/claude` if it picks the wrong one.
+
+### Choosing the lead
+
+Claude Code is the default lead. Codex CLI or Gemini CLI can lead instead:
+
+```bash
+agent-bus up --lead codex
+AGENT_BUS_LEAD=gemini agent-bus run "Add a --json flag to status"
+```
+
+The lead is chosen by `--lead claude|codex|gemini` (on `up` and `run`), then `AGENT_BUS_LEAD`, then `lead` under `[session]` in [`agent-bus.toml`](#project-file), then `claude`. Every lead gets the lead prompt, the lead MCP tools and the `[agent-bus]` wake-up notices:
+
+- **Codex lead:** the lead prompt is passed as `-c developer_instructions=...`, so use a Codex that knows that key (verified with codex-cli 0.166). The bus MCP server gets a 1800-second tool timeout, and Codex's `notify` ends each lead turn. Codex has no turn-start hook here, so the lead counts as busy from its first bus tool call in a turn.
+- **Gemini lead:** Gemini has no system-prompt flag, so the lead prompt opens its first `-i` prompt; interactive `up` asks it to reply that it is ready. The rules can fade after Gemini compresses a long history. Gemini holds what you type until its turn ends, and the lead keeps calling `wait_for_tasks` while workers are busy: **press Esc to cancel the running `wait_for_tasks`, then type**.
+
+Extra lead flags go in `AGENT_BUS_LEAD_ARGS`, for any lead kind. Worker arguments (`AGENT_BUS_CODEX_ARGS`, `agents.<kind>.args`) never apply to the lead. To change the lead of a session, close it with `agent-bus down` and start again, or use `agent-bus run --resume --lead KIND`; a running lead cannot be switched.
 
 ## Unattended runs
 
@@ -150,7 +166,7 @@ agent-bus status --progress
 
 The goal is saved in `.agent-bus/run/goal.md`. `.agent-bus/run/progress.md` is regenerated after every lead turn. `finish_run` takes `status` (`succeeded`, `failed` or `needs_human`) and `summary`, refuses `succeeded` while tasks are open, and writes `.agent-bus/run/report.md`. The bus database keeps `run_status` as `running` until the run ends with one of those three outcomes.
 
-If the lead closes or crashes, `agent-bus run --resume` restarts the lead of the last run with its saved goal and progress. The original start time and budget are kept.
+If the lead closes or crashes, `agent-bus run --resume` restarts the lead of the last run with its saved goal and progress. The original start time, budget and lead kind are kept; `--lead` or `AGENT_BUS_LEAD` overrides the kind.
 
 `--run-budget-min N` or `AGENT_BUS_RUN_BUDGET_MIN` sets the run budget in minutes (default `240`; `0` disables it). Once the run exceeds the budget, `wait_for_tasks` tells the lead once to wrap up with `needs_human`. See the [harness roadmap](docs/harness-roadmap.md) for the Phase 1 design and later phases.
 
@@ -177,13 +193,14 @@ Run these from your project's git repository:
 
 | Option | Default | Purpose |
 |---|---|---|
+| `--lead claude\|codex\|gemini` | `AGENT_BUS_LEAD`, or `claude` | The CLI that runs the lead; see [Choosing the lead](#choosing-the-lead) |
 | `--max-workers N` | `3` | Maximum number of workers |
 | `--max-rounds N` | `3` | Maximum review rounds for requested changes |
 | `--task-budget-min N` | `AGENT_BUS_TASK_BUDGET_MIN`, or `60` | Warn the lead once when a task has been open longer than N minutes; `0` disables |
 | `--session NAME` | `agents-<repo>` | tmux session name; characters outside letters, digits, `_` and `-` in the repo name become `_` |
 | `--no-attach` | Off | Start the session without attaching to it |
 | `--layout background\|split` | `AGENT_BUS_LAYOUT`, or `background` | Keep workers in a background window, or put their panes on the right of the lead |
-| `--safe` | Off, unless `AGENT_BUS_SAFE_MODE=1` | Keep the Claude lead's permission prompts and use safer worker modes; see [Permissions](#permissions) |
+| `--safe` | Off, unless `AGENT_BUS_SAFE_MODE=1` | Keep the lead's permission prompts and use safer worker modes; see [Permissions](#permissions) |
 | `--check CMD` | `AGENT_BUS_CHECK_CMD`, or none | Self-check before `report_done` and required check before merging |
 
 The `--check` command runs with `bash -c` in the worker's worktree, before `report_done` and again at `approve_task`. A worktree is a fresh checkout: it has no `node_modules`, build output or other ignored files. Install what the check needs in the command itself, for example `--check "npm ci && npm test"`. A failing self-check refuses `report_done`, so the worker fixes it before review. Its timeout is the smaller of `AGENT_BUS_CHECK_TIMEOUT_SEC` and 270 seconds; a timeout allows reporting, and approval runs the check again. When the approval check fails, `approve_task` commits nothing and gives the lead the end of the output (about 4,000 characters), which it sends back to the worker.
@@ -291,8 +308,8 @@ The Rust binary reduces startup time and memory use compared with the last Node.
 Agents run unattended, and an approval prompt in a pane nobody watches would stall the team. By default, **neither agent asks for permission**:
 
 - Claude lead and workers: `--dangerously-skip-permissions`
-- Gemini workers: `--yolo`
-- Codex workers: `--dangerously-bypass-approvals-and-sandbox` (no approvals, **no sandbox**, network allowed)
+- Gemini lead and workers: `--yolo`
+- Codex lead and workers: `--dangerously-bypass-approvals-and-sandbox` (no approvals, **no sandbox**, network allowed)
 
 Only run this on a machine and a repository you are willing to let the agents change.
 
@@ -300,7 +317,7 @@ Only run this on a machine and a repository you are willing to let the agents ch
 - Claude refuses this mode when run as root or with `sudo`.
 - With `up` or `run` without `--pr`, approved work is merged into your local branch for you to review before pushing. A successful `run --pr` pushes its run branch and opens a pull request.
 
-`agent-bus up --safe` (or `AGENT_BUS_SAFE_MODE=1`) brings back the Claude lead's permission prompts. Claude workers use `--permission-mode acceptEdits`, which permits edits but can still prompt for other actions. Codex uses `-s workspace-write -a never`: writes only inside its worktree, no network, never asks. Gemini workers use `--approval-mode auto_edit`. Claude and Gemini workers do not use the Codex sandbox. [Generic workers](#generic-workers) run their `command` verbatim in both modes; safe mode only warns on stderr when it contains a known bypass flag.
+`agent-bus up --safe` (or `AGENT_BUS_SAFE_MODE=1`) brings back the lead's permission prompts: a Claude lead runs without the bypass flag, a Codex lead uses `-s workspace-write -a on-request` (sandboxed, asks you in the lead pane), and a Gemini lead uses Gemini's normal prompts. Bus tools stay approved for every lead. Claude workers use `--permission-mode acceptEdits`, which permits edits but can still prompt for other actions. Codex uses `-s workspace-write -a never`: writes only inside its worktree, no network, never asks. Gemini workers use `--approval-mode auto_edit`. Claude and Gemini workers do not use the Codex sandbox. [Generic workers](#generic-workers) run their `command` verbatim in both modes; safe mode only warns on stderr when it contains a known bypass flag. The same warning covers `AGENT_BUS_LEAD_ARGS`.
 
 ## Configuration
 
@@ -310,10 +327,12 @@ Environment variables read by `agent-bus up` and `agent-bus run` (run budget app
 |---|---|---|
 | `AGENT_BUS_SAFE_MODE` | `0` | `1` is the same as `up --safe` (see [Permissions](#permissions)) |
 | `AGENT_BUS_MAX_WORKERS` / `AGENT_BUS_MAX_ROUNDS` | `3` / `3` | Same as `--max-workers` / `--max-rounds`; positive integers |
+| `AGENT_BUS_LEAD` | `claude` | Same as `--lead claude\|codex\|gemini`: the CLI that runs the lead |
+| `AGENT_BUS_LEAD_ARGS` | (empty) | Extra lead flags for any lead kind, added after the lead's permission default |
 | `AGENT_BUS_LAYOUT` | `background` | Same as `up --layout background\|split`; sessions created by older versions keep `split` |
 | `AGENT_BUS_CODEX_ARGS` | `--dangerously-bypass-approvals-and-sandbox` (`-s workspace-write -a never` with `--safe`) | Replaces the default Codex flags. Never combine the bypass flag with `-a`: Codex exits with an error. Add e.g. `-m <model>` |
-| `AGENT_BUS_CLAUDE_ARGS` | (empty) | Extra Claude lead flags, e.g. `--model opus`. `--dangerously-skip-permissions` is added unless `--safe`; these extras are not used for workers |
-| `AGENT_BUS_CODEX_BIN` / `AGENT_BUS_CLAUDE_BIN` / `AGENT_BUS_GEMINI_BIN` | `codex` / `claude` / `gemini` | Worker executables; `AGENT_BUS_CLAUDE_BIN` also selects the lead executable |
+| `AGENT_BUS_CLAUDE_ARGS` | (empty) | Extra flags for a Claude lead only, e.g. `--model opus`. `--dangerously-skip-permissions` is added unless `--safe`; these extras are not used for workers or other lead kinds |
+| `AGENT_BUS_CODEX_BIN` / `AGENT_BUS_CLAUDE_BIN` / `AGENT_BUS_GEMINI_BIN` | `codex` / `claude` / `gemini` | Worker executables; each also runs the lead of that kind |
 | `AGENT_BUS_CODEX_TRUST` | `1` | Mark worker worktrees as trusted so Codex does not prompt at startup |
 | `AGENT_BUS_CODEX_STEER` | `1` | Type task updates, cancellations and lead messages into busy Codex workers' panes at once. `0` holds them until turn end; busy Claude, Gemini and generic workers always wait for their turn end |
 | `AGENT_BUS_ENTER_DELAY_MS` | `700` | Pause before Enter when typing into a pane. Raise it if a TUI swallows the Enter |
@@ -328,7 +347,8 @@ agent-bus **never edits your config files**. Configuration is supplied at launch
 
 - Gemini: generated `run/<name>-settings.json` via `GEMINI_CLI_SYSTEM_SETTINGS_PATH`, with trusted bus MCP (`mcpServers.agent-bus.trust = true`) and BeforeAgent/AfterAgent hooks; worker rules are included in the initial prompt. Hooks are enabled and folder trust is disabled in this generated file. No user settings or worktree files are written. AfterAgent marks the worker idle and types queued notices; Gemini submits them as a fresh turn once its response finishes. Gemini launches reject bus, CLI and worktree paths containing `$`, which Gemini expands in settings.
 - Claude: `--mcp-config`, `--settings` (hooks and the `mcp__agent-bus` permission), `--append-system-prompt`.
-- Codex: `-c mcp_servers.agent_bus.*`, `-c notify=...`.
+- Codex: `-c mcp_servers.agent_bus.*`, `-c notify=...`; a Codex lead also gets `-c developer_instructions=...`.
+- Gemini lead: generated `run/lead-settings.json` via `GEMINI_CLI_SYSTEM_SETTINGS_PATH`, with the bus MCP server trusted and BeforeAgent/AfterAgent lead hooks; only the selected lead's files are written.
 - Generic workers: the optional `mcp_config` table is written as JSON to `run/<name>-mcp.json` and handed over through `env` or `command` placeholders; worker rules are part of the initial prompt unless `{rules}` is passed separately.
 
 The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in a commit.
@@ -344,12 +364,13 @@ The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in
 | `session.check` | `--check` | `AGENT_BUS_CHECK_CMD` | Empty (no project check) |
 | `session.task_budget_min` | `--task-budget-min` | `AGENT_BUS_TASK_BUDGET_MIN` | `60` |
 | `session.run_budget_min` | `run --run-budget-min` | `AGENT_BUS_RUN_BUDGET_MIN` | `240`, applies to new runs |
+| `session.lead` | `--lead` | `AGENT_BUS_LEAD` | `claude`; one of `claude`, `codex`, `gemini` |
 | `session.layout` | `--layout` | `AGENT_BUS_LAYOUT` | `background` |
 | `session.safe` | `--safe` | `AGENT_BUS_SAFE_MODE` | `false` |
 | `agents.codex.bin` | — | `AGENT_BUS_CODEX_BIN` | `codex` |
 | `agents.codex.args` | — | `AGENT_BUS_CODEX_ARGS` | Permission flags described above |
-| `agents.claude.bin` | — | `AGENT_BUS_CLAUDE_BIN` | `claude`, for the lead and Claude workers |
-| `agents.gemini.bin` | — | `AGENT_BUS_GEMINI_BIN` | `gemini`, checked only when launched |
+| `agents.claude.bin` | — | `AGENT_BUS_CLAUDE_BIN` | `claude`, for a Claude lead and Claude workers |
+| `agents.gemini.bin` | — | `AGENT_BUS_GEMINI_BIN` | `gemini`, checked only when launched or selected as the lead |
 | `agents.gemini.args` | — | — | `--yolo`, or `--approval-mode auto_edit` in safe mode |
 | `agents.claude.args` | — | — | `--dangerously-skip-permissions`, or `--permission-mode acceptEdits` in safe mode; workers only |
 | `agents.<name>` with `adapter = "generic"` | — | — | None; see [Generic workers](#generic-workers) |
@@ -357,11 +378,11 @@ The `.agent-bus/` folder is added to `.git/info/exclude`, so it never ends up in
 | `roles.planner` / `roles.tester` | — | — | Unset; falls back to `roles.implementer`, then Codex |
 | `roles.reviewer` | — | — | Unset; default kind for `request_review` when `agent` and `worker` are omitted; falls back to Claude for Codex, Gemini and generic implementations or Codex for Claude implementations |
 
-`--safe` always enables safe mode. Otherwise, a set `AGENT_BUS_SAFE_MODE` enables it only when its value is `1`; `0` or an empty value overrides `safe = true` in the file. Explicit Codex, Claude or Gemini worker arguments replace their defaults, including permission flags. The example file leaves argument overrides commented out; safe mode warns on stderr if resolved worker arguments still contain bypass flags. `agents.claude.args` does not affect the lead's extra `AGENT_BUS_CLAUDE_ARGS`.
+`--safe` always enables safe mode. Otherwise, a set `AGENT_BUS_SAFE_MODE` enables it only when its value is `1`; `0` or an empty value overrides `safe = true` in the file. Explicit Codex, Claude or Gemini worker arguments replace their defaults, including permission flags. The example file leaves argument overrides commented out; safe mode warns on stderr if resolved worker arguments still contain bypass flags. `agents.<kind>.args` never apply to the lead, and the file has no lead arguments; use `AGENT_BUS_LEAD_ARGS`.
 
 Worker/review limits must be positive integers; time budgets are non-negative integers (`0` disables), layout is `background` or `split`, and roles name `codex`, `claude`, `gemini` or a generic agent defined in the same file. Unknown keys and invalid types or values produce an error naming the file and key. `agent-bus config check` validates and prints explicit settings without starting agents or modifying the bus database; it prints `No agent-bus.toml found.` when absent.
 
-Each new session writes resolved values, including empty defaults for removed planner/tester/reviewer roles and defaults for worker-argument keys, so old overrides do not linger in `bus.db`. `run --resume` keeps its original budget/start time and the existing saved limits, session name, check, layout, task budget and permission-mode restoration through CLI arguments, with the same override rules as before. Binaries, worker arguments and roles are resolved again from environment > file > defaults, exactly as for a new session.
+Each new session writes resolved values, including empty defaults for removed planner/tester/reviewer roles and defaults for worker-argument keys, so old overrides do not linger in `bus.db`. `run --resume` keeps its original budget/start time and the existing saved limits, session name, check, layout, task budget, lead kind and permission-mode restoration through CLI arguments, with the same override rules as before. Binaries, worker arguments and roles are resolved again from environment > file > defaults, exactly as for a new session.
 
 ### Generic workers
 
@@ -409,7 +430,7 @@ Turn end:
 
 ## MCP tools
 
-| Lead (Claude) | Worker (Codex, Claude, Gemini or generic) | Both |
+| Lead (Claude, Codex or Gemini) | Worker (Codex, Claude, Gemini or generic) | Both |
 |---|---|---|
 | `delegate_task`, `wait_for_tasks`, `get_task_diff`, `request_review`, `request_changes`, `approve_task`, `amend_task`, `cancel_task`, `peek_worker`, `restart_worker`, `stop_worker`, `finish_run` | `get_task`, `report_done`, `report_review`, `report_blocked` | `send_message`, `read_inbox`, `list_status` |
 
@@ -432,7 +453,8 @@ Commands run sequentially with `bash -c` in the worker's worktree at `report_don
 - **Tested end to end with real tmux, git and MCP**, but with Claude and Codex replaced by fake agents (`cargo test --test e2e -- --nocapture`). The `-c` overrides have been parsed successfully by a real Codex. On your first run with real agents, check that the `[agent-bus] ...` line typed into a TUI is submitted; if not, raise `AGENT_BUS_ENTER_DELAY_MS`.
 - If you are typing into a worker pane at the moment the bus types a notice, the two texts get mixed. Type into the lead pane, not into workers. Notices can reach a worker at any time, not only between turns.
 - Mid-turn updates rely on Codex's TUI: Enter while it works adds the text to the running turn (Codex 0.166 does this by default). An older Codex that queues the text instead still gets it, at the end of the turn.
-- `-c notify=...` overrides the `notify` in your `~/.codex/config.toml`, **only for worker sessions**.
+- `-c notify=...` overrides the `notify` in your `~/.codex/config.toml`, **only for agent-bus Codex workers and a Codex lead**.
+- Whether Esc cancels a running `wait_for_tasks` in a Codex or Gemini lead is not verified; a wait dropped without cancellation can consume its events, but task state survives and `list_status` still shows it.
 - Claude workers can show a folder-trust or bypass-confirmation prompt in a new worktree. The startup-stall notice reports that a worker has not started and includes a pane tail, but cannot answer the prompt; a person must handle it in that pane.
 - With `--safe`, Codex workers have no network (`workspace-write` sandbox). Commands that need the network fail and Codex sees the error; they do not hang. Claude workers use `acceptEdits`, not this sandbox.
 - Conflicts are detected before approval (needs git ≥ 2.38) and sent back to the worker. If a merge still fails (e.g. you committed to the branch in the meantime), the bus runs `merge --abort` and tells the lead. The lead refuses to merge while your main repo is on a different branch than the one `agent-bus up` started on.

@@ -1,10 +1,11 @@
 # Harness roadmap
 
-agent-bus today is an orchestration harness that a person drives: a Claude Code lead in an interactive
-session delegates to Codex, Claude or Gemini workers, reviews their diffs and merges them. The goal of this
-roadmap is a harness that owns the whole loop: it takes a goal, plans tasks with checkable acceptance criteria,
-runs workers in parallel, makes them prove their work, reviews independently, merges behind a gate, and
-calls a person only when a decision is needed or a budget runs out.
+agent-bus today is an orchestration harness that a person drives: a lead in an interactive session
+(Claude Code by default, or Codex CLI or Gemini CLI) delegates to Codex, Claude or Gemini workers, reviews
+their diffs and merges them. The goal of this roadmap is a harness that owns the whole loop: it takes a goal,
+plans tasks with checkable acceptance criteria, runs workers in parallel, makes them prove their work,
+reviews independently, merges behind a gate, and calls a person only when a decision is needed or a budget
+runs out.
 
 ```
 goal / issue / SPEC.md
@@ -46,7 +47,7 @@ A run is one goal pursued until it is done, fails, or needs a person. Nobody has
 
 ## Phase 2: roles and agent adapters
 
-Implemented in Unreleased:
+### Implemented in Unreleased
 
 - `core/adapters.rs` supports Codex, Claude Code and Gemini CLI workers. `delegate_task` accepts `agent`
   (`codex`, `claude` or `gemini`, defaulting to `roles.implementer` or Codex when unset), with per-kind names `codex-N` / `claude-N` / `gemini-N` and a shared worker
@@ -77,10 +78,11 @@ Implemented in Unreleased:
   `idle_after_sec` (`turn_end = "idle"`, the default). Generic workers are named `<name>-N`, accepted by
   `delegate_task.agent`, `request_review.agent` and `roles.*`, and never steered. Codex, Claude and Gemini
   stay built-in adapters.
-
-Remaining:
-
-- Allow a lead other than Claude Code (today the lead relies on Claude's Stop/UserPromptSubmit hooks and --append-system-prompt).
+- A lead other than Claude Code: `up --lead codex|claude|gemini` (also `run --lead`, `AGENT_BUS_LEAD`,
+  `[session] lead`; default `claude`) launches Codex CLI or Gemini CLI as the lead. A Codex lead gets the
+  lead prompt as `developer_instructions`, ends turns through `notify` with `--agent lead` and is marked busy
+  by its own lead tool calls; a Gemini lead gets the rules in its first `-i` prompt and BeforeAgent/AfterAgent
+  lead hooks. Both share `lead_turn_end` (progress, idle, delivery of queued notices).
 
 ## Phase 3: measurement
 
