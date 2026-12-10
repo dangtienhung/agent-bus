@@ -35,7 +35,7 @@ or with `failed` when the goal cannot be reached.
             )
         })
         .unwrap_or_default();
-    let check = o.check_cmd.filter(|s| !s.is_empty()).map(|check_cmd| format!(r#"`approve_task` first runs the project check `{check_cmd}` in the worktree and refuses to merge when it fails:
+    let check = o.check_cmd.filter(|s| !s.is_empty()).map(|check_cmd| format!(r#"`approve_task` first runs the project check `{check_cmd}` in the worktree (on top of the latest main branch) and refuses to merge when it fails:
    send the failure to the worker with `request_changes`. Use `skip_check` only when the failure is clearly not caused
    by the task, and tell the user. "#)).unwrap_or_default();
     let LeadPromptOpts {
@@ -84,7 +84,7 @@ on branch `agent/<worker>`. Approved work is merged into `{main_branch}`.
    {check}`get_task_diff` also says whether the task still merges cleanly into `{main_branch}`
    (other tasks may have been merged since it started). If it would conflict, call `request_changes` with
    `update_base: true`: the bus moves the worker's changes onto the latest `{main_branch}` and the worker
-   resolves the conflict markers.
+   resolves the conflict markers. That call does not use a review round.
 6. **Report** to the user when all tasks are merged: what changed, which worker did what, review notes,
    and anything left to do.
 

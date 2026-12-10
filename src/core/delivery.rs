@@ -1,8 +1,8 @@
 use crate::core::{
     context::ctx,
     db::{
-        get_agent, mark_delivered, set_agent_status, undelivered, AgentStatus, Message,
-        TASK_NOTICE_KINDS,
+        get_agent, mark_delivered, set_agent_status, undelivered, unmark_delivered, AgentStatus,
+        Message, TASK_NOTICE_KINDS,
     },
 };
 use rusqlite::{Transaction, TransactionBehavior};
@@ -22,6 +22,7 @@ fn describe(message: &Message) -> String {
         "task_blocked" => format!("{} is blocked on", message.from_agent),
         "worker_stalled" => format!("{} stopped without reporting", message.from_agent),
         "worker_not_started" => format!("{} has not started", message.from_agent),
+        "worker_silent" => format!("{} went silent on", message.from_agent),
         "run_over_budget" => "the run is over its time budget".into(),
         "task_over_budget" => format!("{} is over the time budget for", message.from_agent),
         "worker_stopped" => format!("{} exited", message.from_agent),
@@ -59,11 +60,37 @@ pub fn summarize(msgs: &[Message], for_lead: bool) -> String {
 pub async fn deliver(name: &str) -> anyhow::Result<bool> {
     let c = ctx()?;
     let claim = claim_delivery(&c.db(), &c.tmux, name, c.steer_workers)?;
-    let Some((pane, text)) = claim else {
+    let Some(claim) = claim else {
         return Ok(false);
     };
-    c.tmux.type_text(&pane, &text).await?;
+    if let Err(error) = c.tmux.type_text(&claim.pane, &claim.text).await {
+        // Nothing reached the pane: the notices must wait for the next delivery, not vanish.
+        let _ = release_delivery(&c.db(), name, &claim);
+        return Err(error);
+    }
     Ok(true)
+}
+
+struct Claim {
+    pane: String,
+    text: String,
+    ids: Vec<i64>,
+    was: AgentStatus,
+}
+
+/// Undo a claim whose text could not be typed: its notices are undelivered again, and an agent
+/// that was idle before the claim is idle again so the next delivery can reach it.
+fn release_delivery(db: &crate::core::db::Db, name: &str, claim: &Claim) -> anyhow::Result<()> {
+    let transaction = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    unmark_delivered(&transaction, &claim.ids)?;
+    if claim.was == AgentStatus::Idle {
+        transaction.execute(
+            "UPDATE agents SET status = 'idle', updated_at = datetime('now') WHERE name = ? AND status = 'busy'",
+            [name],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
 }
 
 fn claim_delivery(
@@ -71,9 +98,9 @@ fn claim_delivery(
     tmux: &crate::infra::tmux::Tmux,
     name: &str,
     steer_workers: bool,
-) -> anyhow::Result<Option<(String, String)>> {
+) -> anyhow::Result<Option<Claim>> {
     let transaction = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-    let claim = (|| -> anyhow::Result<Option<(String, String)>> {
+    let claim = (|| -> anyhow::Result<Option<Claim>> {
         let Some(agent) = get_agent(&transaction, name)? else {
             return Ok(None);
         };
@@ -98,14 +125,14 @@ fn claim_delivery(
             return Ok(None);
         }
         set_agent_status(&transaction, name, AgentStatus::Busy)?;
-        mark_delivered(
-            &transaction,
-            &messages.iter().map(|m| m.id).collect::<Vec<_>>(),
-        )?;
-        Ok(Some((
-            agent.pane_id.unwrap_or_default(),
-            summarize(&messages, agent.role == "lead"),
-        )))
+        let ids = messages.iter().map(|m| m.id).collect::<Vec<_>>();
+        mark_delivered(&transaction, &ids)?;
+        Ok(Some(Claim {
+            pane: agent.pane_id.unwrap_or_default(),
+            text: summarize(&messages, agent.role == "lead"),
+            ids,
+            was: agent.status,
+        }))
     })()?;
     transaction.commit()?;
     Ok(claim)
@@ -144,6 +171,60 @@ mod tests {
         assert_eq!(
             get_agent(&db, "claude-1").unwrap().unwrap().status,
             AgentStatus::Busy
+        );
+    }
+
+    #[test]
+    fn a_claim_that_could_not_be_typed_is_released() {
+        use crate::core::db::{self, NewMessage};
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_db(dir.path()).unwrap();
+        db.execute("INSERT INTO agents(name, role, kind, status, pane_id) VALUES('codex-1', 'worker', 'codex', 'busy', '%1')", []).unwrap();
+        let post = |kind: &str| {
+            db::post_message(
+                &db,
+                &NewMessage {
+                    from: LEAD,
+                    to: "codex-1",
+                    kind,
+                    task_id: Some(1),
+                    body: "Fix it",
+                },
+            )
+            .unwrap()
+        };
+        let (typed, read) = (post("changes_requested"), post("message"));
+        mark_delivered(&db, &[typed, read]).unwrap();
+        db.execute(
+            "UPDATE messages SET read_at = datetime('now') WHERE id = ?",
+            [read],
+        )
+        .unwrap();
+        let claim = |was| Claim {
+            pane: "%1".into(),
+            text: String::new(),
+            ids: vec![typed, read],
+            was,
+        };
+        // A worker that was already busy (steered) stays busy; only the unread notice waits again.
+        release_delivery(&db, "codex-1", &claim(AgentStatus::Busy)).unwrap();
+        let waiting = undelivered(&db, "codex-1").unwrap();
+        assert_eq!(waiting.iter().map(|m| m.id).collect::<Vec<_>>(), [typed]);
+        assert_eq!(
+            get_agent(&db, "codex-1").unwrap().unwrap().status,
+            AgentStatus::Busy
+        );
+        release_delivery(&db, "codex-1", &claim(AgentStatus::Idle)).unwrap();
+        assert_eq!(
+            get_agent(&db, "codex-1").unwrap().unwrap().status,
+            AgentStatus::Idle
+        );
+        // A worker that stopped meanwhile is not revived.
+        set_agent_status(&db, "codex-1", AgentStatus::Stopped).unwrap();
+        release_delivery(&db, "codex-1", &claim(AgentStatus::Idle)).unwrap();
+        assert_eq!(
+            get_agent(&db, "codex-1").unwrap().unwrap().status,
+            AgentStatus::Stopped
         );
     }
 
@@ -187,6 +268,10 @@ mod tests {
         assert_eq!(
             describe(&message("task_over_budget")),
             "codex-1 is over the time budget for task #7"
+        );
+        assert_eq!(
+            describe(&message("worker_silent")),
+            "codex-1 went silent on task #7"
         );
     }
 

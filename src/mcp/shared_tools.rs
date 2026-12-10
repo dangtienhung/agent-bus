@@ -25,19 +25,7 @@ impl BusServer {
                     return Ok(fail("You cannot message yourself."));
                 }
                 if self.me == LEAD {
-                    if let Some(id) = a.task_id.filter(|&id| id != 0) {
-                        if get_task(&db, id)?.is_some_and(|t| t.status == TaskStatus::Blocked) {
-                            update_task(
-                                &db,
-                                id,
-                                &TaskUpdate {
-                                    status: Some(TaskStatus::InProgress),
-                                    stall_nudges: Some(0),
-                                    ..Default::default()
-                                },
-                            )?;
-                        }
-                    }
+                    resume_after_lead_message(&db, &a.to, a.task_id)?;
                 }
                 post_message(
                     &db,

@@ -34,6 +34,10 @@ pub const CHECK_OUTPUT_CHARS: usize = 4000;
 struct MergeCheck {
     line: String,
     conflicts: Vec<String>,
+    /// The main branch commit the check compared against.
+    main: String,
+    /// The main branch moved and the change merges cleanly onto it.
+    movable: bool,
 }
 
 fn check_merge(t: &Task, worktree: &Path, tree: &str) -> anyhow::Result<MergeCheck> {
@@ -46,12 +50,16 @@ fn check_merge(t: &Task, worktree: &Path, tree: &str) -> anyhow::Result<MergeChe
                 c.main_branch
             ),
             conflicts: vec![],
+            main,
+            movable: false,
         });
     }
     let Some(m) = merge_preview(worktree, &t.base_commit, &main, tree)? else {
         return Ok(MergeCheck {
             line: "Merge check: unavailable (needs git 2.38 or later).".into(),
             conflicts: vec![],
+            main,
+            movable: false,
         });
     };
     if m.clean {
@@ -61,6 +69,8 @@ fn check_merge(t: &Task, worktree: &Path, tree: &str) -> anyhow::Result<MergeChe
                 c.main_branch
             ),
             conflicts: vec![],
+            main,
+            movable: true,
         });
     }
     Ok(MergeCheck {
@@ -73,6 +83,8 @@ fn check_merge(t: &Task, worktree: &Path, tree: &str) -> anyhow::Result<MergeChe
             c.main_branch
         ),
         conflicts: m.conflicts,
+        main,
+        movable: false,
     })
 }
 
@@ -358,6 +370,11 @@ impl BusServer {
                         in_flight += 1;
                         report_worker_not_started(t)?;
                         report_task_over_budget(t)?;
+                        if report_worker_silent(t)? {
+                            // The lead is told either way; a pane that cannot be typed into
+                            // keeps its notices for the next delivery.
+                            let _ = deliver(&t.worker).await;
+                        }
                     }
                 }
                 crate::core::run::report_run_over_budget(&c.db())?;
@@ -488,13 +505,15 @@ impl BusServer {
                     t.status.as_str()
                 )));
             }
-            if t.review_round >= i64::from(c.max_rounds) {
+            // Moving the work onto a main branch that moved is not review feedback: it uses no round.
+            if !a.update_base && t.review_round >= i64::from(c.max_rounds) {
                 return Ok(fail(format!(
                     "Task #{} has used all {} review rounds. Fix the rest yourself, \
                     approve it, or ask the user.",
                     t.id, c.max_rounds
                 )));
             }
+            let round = t.review_round + i64::from(!a.update_base);
             let w = get_agent(&c.db(), &t.worker)?;
             let worktree = w
                 .as_ref()
@@ -558,7 +577,7 @@ impl BusServer {
                     &TaskUpdate {
                         status: Some(TaskStatus::ChangesRequested),
                         feedback: Some(Some(a.feedback.clone())),
-                        review_round: Some(t.review_round + 1),
+                        review_round: Some(round),
                         stall_nudges: Some(0),
                         review_tree: Some(review_tree),
                         base_commit: Some(base),
@@ -569,7 +588,7 @@ impl BusServer {
                     &c.dir,
                     &t,
                     "changes_requested",
-                    t.review_round + 1,
+                    round,
                     &a.feedback,
                     None,
                 );
@@ -585,19 +604,21 @@ impl BusServer {
                 )?;
             }
             let sent = deliver(&t.worker).await?;
-            let lessons = if t.review_round + 1 >= 2 {
+            let lessons = if !a.update_base && round >= 2 {
                 format!(
-                    "\nThis task needed feedback {} times. If the cause is a pattern (not a one-off), \
-                    add a one-line rule to AGENTS.md or CLAUDE.md so future briefs and workers avoid it.",
-                    t.review_round + 1
+                    "\nThis task needed feedback {round} times. If the cause is a pattern (not a one-off), \
+                    add a one-line rule to AGENTS.md or CLAUDE.md so future briefs and workers avoid it."
                 )
             } else {
                 String::new()
             };
+            let what = if a.update_base {
+                format!("Sent to {} without using a review round", t.worker)
+            } else {
+                format!("Sent round {round} feedback to {}", t.worker)
+            };
             Ok(text(format!(
-                "Sent round {} feedback to {}{}.{moved}{lessons}",
-                t.review_round + 1,
-                t.worker,
+                "{what}{}.{moved}{lessons}",
                 if sent {
                     ""
                 } else {
@@ -644,6 +665,10 @@ impl BusServer {
                 .filter(|dir| !dir.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("Worker {} has no worktree.", t.worker))?;
             let dir = Path::new(worktree);
+            // What gets merged must be what was checked. When the main branch moved, the worker's
+            // changes are first moved onto it, so the checks below run on the tree that will land.
+            let mut moved = String::new();
+            let mut verified_main = None;
             if a.merge {
                 let m = check_merge(&t, dir, &snapshot_tree(dir)?)?;
                 if !m.conflicts.is_empty() {
@@ -651,6 +676,36 @@ impl BusServer {
                         "Not merged: nothing was committed.\n{}",
                         m.line
                     )));
+                }
+                if m.movable {
+                    let conflicts =
+                        move_changes_onto(dir, &t.base_commit, &m.main, Some(&c.main_branch))?;
+                    update_task(
+                        &c.db(),
+                        t.id,
+                        &TaskUpdate {
+                            base_commit: Some(m.main.clone()),
+                            review_tree: Some(None),
+                            ..Default::default()
+                        },
+                    )?;
+                    if !conflicts.is_empty() {
+                        return Ok(fail(format!(
+                            "Not merged: nothing was committed. Moving the changes onto {} {} left \
+                            conflict markers in: {}. Call request_changes so the worker resolves them.",
+                            c.main_branch,
+                            short(&m.main),
+                            conflicts.join(", ")
+                        )));
+                    }
+                    moved = format!(
+                        " The changes were moved onto {} {} before the checks.",
+                        c.main_branch,
+                        short(&m.main)
+                    );
+                }
+                if m.movable || m.main == t.base_commit {
+                    verified_main = Some(m.main);
                 }
             }
             let mut checked = String::new();
@@ -685,7 +740,7 @@ impl BusServer {
                     };
                     let output = r.output.trim();
                     return Ok(fail(format!(
-                        "Not approved: the check `{}` {} in {}. Nothing was committed.\nLast \
+                        "Not approved: the check `{}` {} in {}. Nothing was committed.{moved}\nLast \
                         output:\n{}\n\nSend the failure to the worker with request_changes. Use \
                         skip_check only if the failure is not caused by this task.",
                         c.check_cmd,
@@ -711,7 +766,18 @@ impl BusServer {
                     Ok(note) if !note.is_empty() => checked.push_str(&format!(" {note}")),
                     Ok(_) => {},
                     Err(Failure::Cancelled) => return Ok(fail("approve_task was cancelled while the acceptance commands were running. Nothing was committed.")),
-                    Err(Failure::Failed(detail) | Failure::TimedOut(detail)) => return Ok(fail(format!("Not approved: {detail}\nNothing was committed.\n\nSend the failure to the worker with request_changes. Use skip_check only if the failure is not caused by this task."))),
+                    Err(Failure::Failed(detail) | Failure::TimedOut(detail)) => return Ok(fail(format!("Not approved: {detail}\nNothing was committed.{moved}\n\nSend the failure to the worker with request_changes. Use skip_check only if the failure is not caused by this task."))),
+                }
+            }
+            if let Some(expected) = &verified_main {
+                let now = rev_parse(&c.root, &format!("refs/heads/{}", c.main_branch))?;
+                if &now != expected {
+                    return Ok(fail(format!(
+                        "Not merged: {} moved to {} while the checks ran. Nothing was committed. \
+                        Call approve_task again to check the new result.",
+                        c.main_branch,
+                        short(&now)
+                    )));
                 }
             }
             let committed = commit_all(
@@ -726,6 +792,7 @@ impl BusServer {
             } else {
                 "Nothing to commit.".into()
             };
+            note.push_str(&moved);
             note.push_str(&checked);
             let mut status = TaskStatus::Approved;
             // A worker that committed its own work leaves nothing to commit, yet its branch is not in main.
@@ -812,17 +879,7 @@ impl BusServer {
             }
             {
                 let db = c.db();
-                if t.status == TaskStatus::Blocked {
-                    update_task(
-                        &db,
-                        t.id,
-                        &TaskUpdate {
-                            status: Some(TaskStatus::InProgress),
-                            stall_nudges: Some(0),
-                            ..Default::default()
-                        },
-                    )?;
-                }
+                resume_after_lead_message(&db, &t.worker, Some(t.id))?;
                 post_message(
                     &db,
                     &NewMessage {

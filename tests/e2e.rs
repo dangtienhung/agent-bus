@@ -895,7 +895,26 @@ async fn scenario(h: &Harness) {
     );
     out = call_err!(lead, "approve_task", {"task_id": 2});
     has!(out, "Not merged: nothing was committed");
+    // Moving onto main is not review feedback: it works with every round used and uses none.
+    let rounds = Connection::open(h.repo.join(".agent-bus/bus.db")).unwrap();
+    rounds
+        .execute("UPDATE tasks SET review_round = 3 WHERE id = 2", [])
+        .unwrap();
     out = call!(lead, "request_changes", {"task_id": 2, "feedback": "Keep both mod and mul.", "update_base": true});
+    has!(out, "Sent to codex-1 without using a review round");
+    lacks!(out, "feedback 4 times");
+    let round = |h: &Harness| -> i64 {
+        h.db()
+            .query_row("SELECT review_round FROM tasks WHERE id = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(round(h), 3);
+    rounds
+        .execute("UPDATE tasks SET review_round = 0 WHERE id = 2", [])
+        .unwrap();
+    drop(rounds);
     let moved = out
         .split_once("Moved its changes onto main ")
         .expect("base update result")
@@ -926,6 +945,8 @@ async fn scenario(h: &Harness) {
         out,
         "Resolve the conflict markers (<<<<<<< ======= >>>>>>>) in: app.js"
     );
+    has!(out, "## Feedback from the lead — fix these");
+    assert_eq!(round(h), 0);
     fs::write(wt.join("app.js"), "export const add = (a, b) => a + b;\nexport const sub = (a, b) => a - b;\nexport const mod = (a, b) => a % b;\nexport const mul = (a, b) => a * b;\n").unwrap();
     call!(worker, "report_done", {"task_id": 2, "summary": "Kept mod and mul", "verification": "test ! -e CHECK_FAIL\nexit 0 (no output)"});
     out = call!(lead, "get_task_diff", {"task_id": 2});
@@ -1337,6 +1358,93 @@ async fn scenario(h: &Harness) {
             .trim(),
         "0"
     );
+
+    step("A busy worker whose pane stops changing is reported and gets its waiting notice");
+    let silent_pane = h.agent("codex-4", "pane_id").unwrap();
+    let merged_only = json!([
+        "Must not remove left.txt",
+        {"text": "left.txt and right.txt never exist together", "cmd": "! { test -e left.txt && test -e right.txt; }"}
+    ]);
+    out = call!(lead, "delegate_task", {"title": "Add right", "brief": "Add right.txt beside the other files.", "worker": "codex-4", "acceptance": merged_only});
+    has!(out, "Task #8 assigned to codex-4");
+    // codex-4 never ended its last turn, so the bus still sees it as busy and holds the notice.
+    assert_eq!(h.agent("codex-4", "status").as_deref(), Some("busy"));
+    assert!(!h.capture(&silent_pane).unwrap().contains("new task #8"));
+    state
+        .execute(
+            "INSERT INTO meta(key, value) VALUES('worker_silent_sec', '1') \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .unwrap();
+    for _ in 0..4 {
+        out = call!(lead, "wait_for_tasks", {"timeout_sec": 5, "task_ids": [8]});
+        if out.contains("without any change in its pane") {
+            break;
+        }
+    }
+    has!(out, "codex-4 has been busy on task #8");
+    has!(out, "without any change in its pane");
+    has!(out, "CODEX");
+    h.pane_has(&silent_pane, "new task #8", "silent worker gets its notice")
+        .await;
+    state
+        .execute(
+            "UPDATE meta SET value = '600' WHERE key = 'worker_silent_sec'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        h.db()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE kind = 'worker_silent' AND task_id = 8",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+    println!("  silent busy worker reported once; its held notice was typed ✓");
+
+    step("approve_task checks the merged result when main moved");
+    call!(committer, "get_task");
+    fs::write(committed_wt.join("right.txt"), "right\n").unwrap();
+    call!(committer, "report_done", {"task_id": 8, "summary": "Added right.txt.", "verification": "test -e right.txt\nexit 0 (no output)"});
+    fs::write(h.repo.join("left.txt"), "left\n").unwrap();
+    h.git(&["add", "left.txt"]);
+    h.git(&["commit", "-qm", "user adds left"]);
+    let moved_main = h.git(&["rev-parse", "main"]).trim().to_owned();
+    out = call_err!(lead, "approve_task", {"task_id": 8});
+    println!("  {}", out.lines().next().unwrap_or_default());
+    has!(out, "criterion #2");
+    has!(out, "Nothing was committed");
+    has!(
+        out,
+        &format!(
+            "The changes were moved onto main {} before the checks",
+            &moved_main[..10]
+        )
+    );
+    assert_eq!(h.task_status(8), "done");
+    assert!(!h.repo.join("right.txt").exists(), "main must stay green");
+    assert!(committed_wt.join("left.txt").exists());
+    assert!(committed_wt.join("right.txt").exists());
+    assert_eq!(
+        h.db()
+            .query_row("SELECT base_commit FROM tasks WHERE id = 8", [], |r| r
+                .get::<_, String>(
+                0
+            ))
+            .unwrap(),
+        moved_main
+    );
+    out = call!(lead, "get_task_diff", {"task_id": 8});
+    has!(out, "Merge check: main has not moved");
+    has!(out, "Comparing: task base");
+    out = call!(lead, "approve_task", {"task_id": 8, "skip_check": true});
+    has!(out, "Merged into main.");
+    assert!(h.repo.join("right.txt").exists());
+    println!("  check ran on main + the change; a red combination was not merged ✓");
     committer.close().await.unwrap();
     drop(state);
 

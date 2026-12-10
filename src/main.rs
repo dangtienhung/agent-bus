@@ -5,7 +5,7 @@ pub mod infra;
 pub mod mcp;
 pub mod prompts;
 
-use crate::core::db::DEFAULT_STARTUP_STALL_SEC;
+use crate::core::db::{DEFAULT_STARTUP_STALL_SEC, DEFAULT_WORKER_SILENT_SEC};
 use crate::core::workers::DEFAULT_TASK_BUDGET_MIN;
 use commands::run::DEFAULT_RUN_BUDGET_MIN;
 use commands::up::{
@@ -56,6 +56,7 @@ Environment (read by `up` and `run`):
   AGENT_BUS_ENTER_DELAY_MS  default: 700, pause before Enter when typing into a pane
   AGENT_BUS_CHECK_CMD       same as --check
   AGENT_BUS_STARTUP_STALL_SEC  default: {DEFAULT_STARTUP_STALL_SEC}, warn when a worker has not picked up its task; 0 disables
+  AGENT_BUS_WORKER_SILENT_SEC  default: {DEFAULT_WORKER_SILENT_SEC}, warn when a busy worker's pane has not changed for this long; 0 disables
   AGENT_BUS_TASK_BUDGET_MIN  default: {DEFAULT_TASK_BUDGET_MIN}, warn once when a task exceeds this many minutes; same as --task-budget-min; 0 disables
   AGENT_BUS_RUN_BUDGET_MIN   default: {DEFAULT_RUN_BUDGET_MIN}, run budget in minutes; same as --run-budget-min; 0 disables
   AGENT_BUS_CHECK_TIMEOUT_SEC  default: {DEFAULT_CHECK_TIMEOUT_SEC}, the check command is killed after this
@@ -216,6 +217,7 @@ mod tests {
             "AGENT_BUS_CHECK_CMD",
             "AGENT_BUS_CHECK_TIMEOUT_SEC",
             "AGENT_BUS_STARTUP_STALL_SEC",
+            "AGENT_BUS_WORKER_SILENT_SEC",
             "AGENT_BUS_TASK_BUDGET_MIN",
             "--task-budget-min",
         ] {

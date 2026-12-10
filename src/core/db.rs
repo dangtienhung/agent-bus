@@ -387,6 +387,33 @@ pub fn update_task(db: &Db, id: i64, u: &TaskUpdate) -> anyhow::Result<()> {
     )?;
     Ok(())
 }
+/// A lead message is fresh direction for the worker: a blocked task named by `task_id` goes
+/// back to in progress, and the reminder count of the task the message is about (or, with no
+/// `task_id`, the recipient's current task) starts again. Without that, a worker that already
+/// stalled once would end later turns without reporting and nobody would be told.
+pub fn resume_after_lead_message(db: &Db, to: &str, task_id: Option<i64>) -> anyhow::Result<()> {
+    let named = task_id.filter(|id| *id != 0);
+    let id = match named {
+        Some(id) => Some(id),
+        None => get_agent(db, to)?.and_then(|a| a.current_task.filter(|id| *id != 0)),
+    };
+    let Some(t) = id.map(|id| get_task(db, id)).transpose()?.flatten() else {
+        return Ok(());
+    };
+    let unblock = named.is_some() && t.status == TaskStatus::Blocked;
+    if unblock || WORKING_TASK_STATUSES.contains(&t.status) {
+        update_task(
+            db,
+            t.id,
+            &TaskUpdate {
+                status: unblock.then_some(TaskStatus::InProgress),
+                stall_nudges: Some(0),
+                ..Default::default()
+            },
+        )?;
+    }
+    Ok(())
+}
 pub fn post_message(db: &Db, m: &NewMessage) -> anyhow::Result<i64> {
     db.execute(
         "INSERT INTO messages(from_agent, to_agent, kind, task_id, body, created_at) VALUES(?, ?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))",
@@ -406,6 +433,17 @@ pub fn undelivered(db: &Db, to: &str) -> anyhow::Result<Vec<Message>> {
 pub fn mark_delivered(db: &Db, ids: &[i64]) -> anyhow::Result<()> {
     message_transaction(db, || {
         let mut statement = db.prepare("UPDATE messages SET delivered_at = datetime('now') WHERE id = ? AND delivered_at IS NULL")?;
+        for id in ids {
+            statement.execute([id])?;
+        }
+        Ok(())
+    })
+}
+/// Undo `mark_delivered` for notices that never reached the pane; read messages stay as they are.
+pub fn unmark_delivered(db: &Db, ids: &[i64]) -> anyhow::Result<()> {
+    message_transaction(db, || {
+        let mut statement =
+            db.prepare("UPDATE messages SET delivered_at = NULL WHERE id = ? AND read_at IS NULL")?;
         for id in ids {
             statement.execute([id])?;
         }
@@ -458,6 +496,7 @@ pub fn has_message_since(
 }
 
 pub const DEFAULT_STARTUP_STALL_SEC: i64 = 90;
+pub const DEFAULT_WORKER_SILENT_SEC: i64 = 600;
 
 /// Only assigned tasks can stall at startup; a restart resets the age.
 pub fn startup_stall_age(db: &Db, task_id: i64) -> anyhow::Result<Option<i64>> {
@@ -597,6 +636,67 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lead_messages_restart_reminders_and_unblock_only_the_named_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(dir.path()).unwrap();
+        db.execute(
+            "INSERT INTO agents(name, role, status) VALUES('codex-1', 'worker', 'idle')",
+            [],
+        )
+        .unwrap();
+        let id = create_task(
+            &db,
+            &NewTask {
+                acceptance: None,
+                title: "Stalled",
+                brief: "Work",
+                worker: "codex-1",
+                base: "abc",
+            },
+        )
+        .unwrap();
+        set_current_task(&db, "codex-1", Some(id)).unwrap();
+        let set = |status: TaskStatus| {
+            update_task(
+                &db,
+                id,
+                &TaskUpdate {
+                    status: Some(status),
+                    stall_nudges: Some(3),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        };
+        let state = || {
+            let t = get_task(&db, id).unwrap().unwrap();
+            (t.status, t.stall_nudges)
+        };
+        // A stalled worker that the lead nudges must be reminded and reported again.
+        for task_id in [Some(id), None, Some(0)] {
+            for status in WORKING_TASK_STATUSES {
+                set(*status);
+                resume_after_lead_message(&db, "codex-1", task_id).unwrap();
+                assert_eq!(state(), (*status, 0));
+            }
+        }
+        set(TaskStatus::Blocked);
+        resume_after_lead_message(&db, "codex-1", None).unwrap();
+        assert_eq!(state(), (TaskStatus::Blocked, 3));
+        resume_after_lead_message(&db, "codex-1", Some(id)).unwrap();
+        assert_eq!(state(), (TaskStatus::InProgress, 0));
+        // Closed tasks and unknown recipients or tasks are left alone.
+        for status in [TaskStatus::Done, TaskStatus::Merged, TaskStatus::Cancelled] {
+            set(status);
+            resume_after_lead_message(&db, "codex-1", Some(id)).unwrap();
+            assert_eq!(state(), (status, 3));
+        }
+        resume_after_lead_message(&db, "missing", None).unwrap();
+        resume_after_lead_message(&db, "codex-1", Some(999)).unwrap();
+        assert_eq!(state(), (TaskStatus::Cancelled, 3));
+    }
+
     #[test]
     fn migrate_adds_worker_kind_and_preserves_legacy_codex() {
         use crate::core::adapters::AgentKind;

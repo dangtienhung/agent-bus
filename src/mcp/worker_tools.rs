@@ -39,10 +39,10 @@ impl BusServer {
                 (count_unread(&db, &self.me, &UnreadFilter::default())?, task_messages(&db, &self.me, "task_amended", t.id)?)
             };
             let mut parts = vec![format!("Task #{}: {}", t.id, t.title), format!("Worktree: {} (branch {})", nullable(a.worktree.as_deref()), nullable(a.branch.as_deref()))];
-            if t.review_round > 0 {
-                if let Some(feedback) = t.feedback.as_ref().filter(|f| !f.is_empty()) {
-                    parts.push(format!("## Review feedback (round {}) — fix these, then call report_done again\n{}", t.review_round, feedback));
-                }
+            if let Some(feedback) = t.feedback.as_ref().filter(|f| !f.is_empty()) {
+                // update_base sends feedback without a review round, so round 0 can carry feedback too.
+                let heading = if t.review_round > 0 { format!("Review feedback (round {})", t.review_round) } else { "Feedback from the lead".into() };
+                parts.push(format!("## {heading} — fix these, then call report_done again\n{feedback}"));
             }
             parts.push(format!("## Brief\n{}", t.brief));
             if !updates.is_empty() {
