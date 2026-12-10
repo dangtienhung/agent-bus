@@ -728,7 +728,12 @@ impl BusServer {
             };
             note.push_str(&checked);
             let mut status = TaskStatus::Approved;
-            if a.merge && committed {
+            // A worker that committed its own work leaves nothing to commit, yet its branch is not in main.
+            let unmerged = w
+                .branch
+                .as_deref()
+                .is_some_and(|b| !b.is_empty() && !is_merged_into_head(&c.root, b));
+            if a.merge && (committed || unmerged) {
                 let m = merge_branch(
                     &c.root,
                     branch,

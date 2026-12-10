@@ -156,6 +156,10 @@ impl BusServer {
             let c = ctx()?;
             let t = require_task(a.task_id)?;
             if t.worker != self.me { return Ok(fail(format!("Task #{} is not yours.", a.task_id))); }
+            // A closed task (done, approved, merged, cancelled) must stay closed: only work in progress can block.
+            if !WORKING_TASK_STATUSES.contains(&t.status) && t.status != TaskStatus::Blocked {
+                return Ok(fail(format!("Task #{} is {}.", a.task_id, t.status.as_str())));
+            }
             {
                 let db = c.db();
                 update_task(&db, t.id, &TaskUpdate { status: Some(TaskStatus::Blocked), ..Default::default() })?;

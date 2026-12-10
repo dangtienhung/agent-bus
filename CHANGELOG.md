@@ -15,6 +15,12 @@ All notable changes to this project are documented here. The format follows [Kee
 - `finish_run` lead tool records `succeeded`, `failed` or `needs_human` with a summary and writes `.agent-bus/run/report.md`; success is refused while tasks are open.
 - `.agent-bus/run/goal.md` saves the goal; `.agent-bus/run/progress.md` is regenerated after every lead turn and printed by `agent-bus status --progress`.
 
+### Fixed
+
+- `report_blocked` is refused on a task that is no longer in progress or blocked, so a worker that has not seen a cancellation yet cannot reopen a cancelled, done, approved or merged task. `cancel_task` discards a worktree only while its worker still holds that task.
+- `approve_task` merges the worker branch when the worker committed its own work: such a task was recorded as `merged` with "Nothing to commit" while the commit stayed on `agent/<worker>`.
+- The lead's Stop hook reads waiting notices and marks the lead idle in one `IMMEDIATE` transaction. A message posted between the two steps could be left undelivered with the lead idle.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added

@@ -101,7 +101,8 @@ any open status ──cancel_task / stop_worker──► cancelled
 - `restart_worker` preserves the worker kind, task, branch, worktree and index, resets `stall_nudges`, regenerates the launch script from current meta, and uses `respawn-pane -k` when the pane exists and is still owned by that worker. Otherwise it creates a pane in the background `workers` window, or splits from the lead in split mode. Optional `codex_args` updates meta for later Codex launches.
 - `request_changes` is limited by `--max-rounds` (3 by default).
 - The lead answering a blocked task with `send_message` (with `task_id`) moves it back to `in_progress`.
-- `cancel_task` frees the worker, discards its uncommitted changes (`git reset --hard <base> && git clean -fd`) so it can be reused, and tells it to stop. `stop_worker` cancels the worker's open task but keeps its changes.
+- `cancel_task` frees the worker, discards its uncommitted changes (`git reset --hard <base> && git clean -fd`) so it can be reused, and tells it to stop. The worktree is discarded only while the worker still holds that task. `stop_worker` cancels the worker's open task but keeps its changes.
+- `report_blocked` is accepted only for a task that is assigned, in progress, changes requested or already blocked; a closed task stays closed.
 
 ### Verification and review loop
 

@@ -974,6 +974,21 @@ async fn scenario(h: &Harness) {
     )
     .await;
     println!("  worktree clean, task cancelled, codex-1 told ✓");
+    // A worker that has not seen the cancellation yet must not reopen the task.
+    out = call_err!(worker, "report_blocked", {"task_id": 2, "question": "Should mul accept strings?"});
+    has!(out, "Task #2 is cancelled.");
+    assert_eq!(h.task_status(2), "cancelled");
+    assert_eq!(
+        h.db()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE kind = 'task_blocked' AND body LIKE '%accept strings%'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    println!("  report_blocked refused on the cancelled task; the lead was not asked ✓");
 
     step("An assigned worker that never starts warns once, with its pane tail");
     out = call!(lead, "delegate_task", {"title": "Add div", "brief": "Add a div(a, b) function to app.js, exported like the others."});
@@ -1291,6 +1306,38 @@ async fn scenario(h: &Harness) {
     has!(out, "No worker named 'missing'");
     out = call_err!(lead, "restart_worker", {"worker": "codex-2"});
     has!(out, "worktree is missing");
+
+    step("approve_task merges work that the worker committed itself");
+    let committed_wt = PathBuf::from(h.agent("codex-4", "worktree").unwrap());
+    let mut committer = h.client("codex-4").await;
+    call!(committer, "get_task");
+    fs::write(
+        committed_wt.join("committed.js"),
+        "export const committed = true;\n",
+    )
+    .unwrap();
+    h.sh("git", &["add", "-A"], &committed_wt);
+    h.sh(
+        "git",
+        &["commit", "-qm", "worker committed its own work"],
+        &committed_wt,
+    );
+    call!(committer, "report_done", {"task_id": 7, "summary": "Added committed.js and committed it.", "verification": "git status --porcelain\n(no output)"});
+    out = call!(lead, "approve_task", {"task_id": 7});
+    println!("  {out}");
+    has!(out, "Nothing to commit.");
+    has!(out, "Merged into main.");
+    assert_eq!(h.task_status(7), "merged");
+    assert!(
+        h.repo.join("committed.js").exists(),
+        "the worker's own commit reached main"
+    );
+    assert_eq!(
+        h.git(&["rev-list", "--count", "main..agent/codex-4"])
+            .trim(),
+        "0"
+    );
+    committer.close().await.unwrap();
     drop(state);
 
     step("agent-bus down --remove-worktrees");
