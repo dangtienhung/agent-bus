@@ -1,7 +1,7 @@
 use super::result::fail;
 use crate::core::{
     context::ctx,
-    db::get_agent,
+    db::{get_agent, set_agent_status, AgentStatus},
     delivery::{BUS, LEAD},
 };
 use rmcp::{
@@ -85,6 +85,13 @@ impl ServerHandler for BusServer {
         }
         normalize_numbers(&mut arguments);
         request.arguments = arguments.as_object().cloned();
+        if self.me == LEAD {
+            if let Err(error) =
+                ctx().and_then(|c| set_agent_status(&c.db(), LEAD, AgentStatus::Busy))
+            {
+                return Ok(fail(error.to_string()).into());
+            }
+        }
         self.tool_router
             .call(ToolCallContext::new(self, request, context))
             .await
@@ -421,6 +428,11 @@ mod tests {
         )
         .unwrap();
         set_current_task(&db, "codex-1", Some(id)).unwrap();
+        db.execute(
+            "INSERT INTO agents(name,role,status) VALUES('lead','lead','idle')",
+            [],
+        )
+        .unwrap();
         std::env::set_var("AGENT_BUS_DIR", dir.path());
 
         // Exercise the actual rmcp handshake, then use its peer for per-request contexts.
@@ -478,6 +490,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body(result), ("wait_for_tasks was cancelled.".into(), true));
+        assert_eq!(
+            get_agent(&db, LEAD).unwrap().unwrap().status,
+            AgentStatus::Busy
+        );
         assert_eq!(
             count_unread(&db, LEAD, &UnreadFilter::default()).unwrap(),
             1

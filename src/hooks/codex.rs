@@ -49,6 +49,9 @@ pub async fn codex_notify(agent: &str, payload: &str) -> anyhow::Result<()> {
     if data.get("type").and_then(Value::as_str) != Some("agent-turn-complete") {
         return Ok(());
     }
+    if agent == LEAD {
+        return super::lead::lead_turn_end().await;
+    }
     let c = ctx()?;
     let last = prefix(
         &data

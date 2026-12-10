@@ -1,6 +1,6 @@
 pub fn worker_start_prompt(name: &str) -> String {
     format!(
-        r#"You are `{name}`, a worker agent in an agent-bus team led by Claude. Call the `get_task` tool of the `agent_bus` MCP server now to receive your task, then do it in the current directory (your own git worktree). When finished call `report_done` (or `report_review` for review tasks); if you are blocked call `report_blocked`."#
+        r#"You are `{name}`, a worker agent in an agent-bus team led by the lead agent. Call the `get_task` tool of the `agent_bus` MCP server now to receive your task, then do it in the current directory (your own git worktree). When finished call `report_done` (or `report_review` for review tasks); if you are blocked call `report_blocked`."#
     )
 }
 

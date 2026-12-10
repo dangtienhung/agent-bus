@@ -1,7 +1,7 @@
 use crate::commands::args::opt;
 use crate::core::{
     context::ctx,
-    db::{set_agent_status, set_meta, AgentStatus},
+    db::{get_meta, set_agent_status, set_meta, AgentStatus},
     delivery::{deliver, LEAD},
     workers::report_worker_stopped,
 };
@@ -10,8 +10,10 @@ use crate::hooks::{
     codex::codex_notify,
     gemini::{gemini_worker_busy, gemini_worker_stop},
     generic::{hook_agent, worker_busy, worker_stop},
+    lead::{lead_busy, lead_turn_end},
 };
 use rusqlite::params;
+use std::io::Read;
 
 pub async fn hook(args: &[String]) -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
@@ -46,6 +48,14 @@ pub async fn hook(args: &[String]) -> anyhow::Result<()> {
                 gemini_worker_busy(&agent)
             }
         }
+        Some("gemini-lead-stop" | "gemini-lead-busy") => {
+            let _ = std::io::stdin().read_to_string(&mut String::new());
+            if args[0] == "gemini-lead-stop" {
+                lead_turn_end().await
+            } else {
+                lead_busy()
+            }
+        }
         Some("worker-stop" | "worker-busy") => {
             let agent = hook_agent(opt(args, "--agent", None), std::env::var("AGENT_NAME").ok())?;
             if args[0] == "worker-stop" {
@@ -72,7 +82,8 @@ pub fn register_lead(args: &[String]) -> anyhow::Result<()> {
         }
     }
     if let Some(pane) = pane.as_deref().filter(|s| !s.is_empty()) {
-        c.tmux.label(pane, "lead (claude)");
+        let kind = get_meta(&c.db(), "lead_kind")?.unwrap_or_else(|| "claude".into());
+        c.tmux.label(pane, &format!("lead ({kind})"));
     }
     Ok(())
 }
