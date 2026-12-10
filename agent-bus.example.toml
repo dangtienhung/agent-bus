@@ -1,0 +1,23 @@
+# Copy to agent-bus.toml at the repository root and commit it for your team.
+# Every key is optional. CLI flags override environment variables, which override
+# these project settings; unspecified settings keep the session defaults.
+[session]
+max_workers = 3          # u32
+max_rounds = 3           # u32
+check = "cargo test"     # Project check command
+task_budget_min = 60     # u64 minutes; 0 disables
+run_budget_min = 240     # u64 minutes; 0 disables
+layout = "background"   # background | split
+safe = false            # true enables permission prompts and worker sandboxing
+
+[roles]
+implementer = "codex"    # codex | claude, for normal tasks
+reviewer = "claude"      # codex | claude, for review tasks
+
+[agents.codex]
+bin = "codex"
+args = "--dangerously-bypass-approvals-and-sandbox"
+
+[agents.claude]
+bin = "claude"
+args = "--dangerously-skip-permissions"
