@@ -1,6 +1,7 @@
 use super::{args::nonnegative_int_opt, up};
 use crate::{
     core::{
+        config,
         context::{paths, Paths, BUS_DIR_NAME},
         db::{get_meta, open_db, set_meta, Db},
     },
@@ -39,7 +40,11 @@ fn run_budget(raw: Option<&str>) -> anyhow::Result<i64> {
     anyhow::bail!("{name} must be a non-negative integer (minutes).")
 }
 
-fn parse(args: &[String], env_budget: Option<&str>) -> anyhow::Result<(Vec<String>, RunConfig)> {
+fn parse(
+    args: &[String],
+    env_budget: Option<&str>,
+    file_budget: impl FnOnce() -> anyhow::Result<Option<u64>>,
+) -> anyhow::Result<(Vec<String>, RunConfig)> {
     let mut up_args = Vec::new();
     let (mut goal, mut spec, mut budget) = (None, None, None);
     let (mut resume, mut pr) = (false, false);
@@ -99,7 +104,13 @@ fn parse(args: &[String], env_budget: Option<&str>) -> anyhow::Result<(Vec<Strin
         _ => anyhow::bail!("Pass a goal or --spec FILE, or use agent-bus run --resume."),
     };
     anyhow::ensure!(!goal.trim().is_empty(), "The run goal must not be empty.");
-    let budget_min = run_budget(budget.as_deref().or(env_budget))?;
+    let budget_min = if budget.is_some() || env_budget.is_some() {
+        run_budget(budget.as_deref().or(env_budget))?
+    } else {
+        file_budget()?
+            .map(|n| n as i64)
+            .unwrap_or(DEFAULT_RUN_BUDGET_MIN)
+    };
     Ok((
         up_args,
         RunConfig::New {
@@ -114,6 +125,10 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let (mut args, config) = parse(
         args,
         std::env::var("AGENT_BUS_RUN_BUDGET_MIN").ok().as_deref(),
+        || {
+            let root = git_root(&std::env::current_dir()?)?;
+            Ok(config::load(Path::new(&root))?.and_then(|file| file.session.run_budget_min))
+        },
     )?;
     if matches!(config, RunConfig::Resume) {
         let root = git_root(&std::env::current_dir()?)?;
@@ -279,6 +294,43 @@ mod tests {
     }
 
     #[test]
+    fn run_budget_precedence_includes_project_file_and_keeps_resume() {
+        for (cli, env, file, expected) in [
+            (Some("12"), Some("invalid"), Some(34), 12),
+            (None, Some("23"), Some(34), 23),
+            (None, None, Some(34), 34),
+            (None, None, Some(0), 0),
+            (None, None, None, 240),
+        ] {
+            let mut values = args(&["goal"]);
+            if let Some(cli) = cli {
+                values.extend(args(&["--run-budget-min", cli]));
+            }
+            let (_, config) = parse(&values, env, || Ok(file)).unwrap();
+            assert!(matches!(config, RunConfig::New { budget_min, .. } if budget_min == expected));
+        }
+        assert!(matches!(
+            parse(&args(&["--resume"]), Some("invalid"), || panic!(
+                "Resume must not read file settings"
+            ))
+            .unwrap()
+            .1,
+            RunConfig::Resume
+        ));
+    }
+
+    #[test]
+    fn usage_and_explicit_budgets_do_not_load_project_settings() {
+        let no_file =
+            || -> anyhow::Result<Option<u64>> { panic!("Project settings must not be read") };
+        let error = parse(&[], None, no_file).err().unwrap().to_string();
+        assert!(error.starts_with("Pass a goal or --spec FILE"));
+        assert!(parse(&args(&["goal", "--run-budget-min", "1"]), None, no_file).is_ok());
+        assert!(parse(&args(&["goal"]), Some("2"), no_file).is_ok());
+        assert!(parse(&args(&["goal"]), Some("invalid"), no_file).is_err());
+    }
+
+    #[test]
     fn goals_specs_and_up_options() {
         let values = args(&[
             "--safe",
@@ -300,7 +352,7 @@ mod tests {
             "--run-budget-min",
             "12",
         ]);
-        let (up, run) = parse(&values, Some("invalid")).unwrap();
+        let (up, run) = parse(&values, Some("invalid"), || Ok(None)).unwrap();
         assert_eq!(
             up,
             args(&[
@@ -325,12 +377,22 @@ mod tests {
         );
         let file = tempfile::NamedTempFile::new().unwrap();
         fs::write(file.path(), "Goal\nwith details\n").unwrap();
-        let (_, run) = parse(&args(&["--spec", file.path().to_str().unwrap()]), None).unwrap();
+        let (_, run) = parse(
+            &args(&["--spec", file.path().to_str().unwrap()]),
+            None,
+            || Ok(None),
+        )
+        .unwrap();
         assert!(
             matches!(run, RunConfig::New { goal, budget_min: 240, pr: false } if goal == "Goal\nwith details\n")
         );
         fs::write(file.path(), " \n").unwrap();
-        assert!(parse(&args(&["--spec", file.path().to_str().unwrap()]), None).is_err());
+        assert!(parse(
+            &args(&["--spec", file.path().to_str().unwrap()]),
+            None,
+            || Ok(None)
+        )
+        .is_err());
         for values in [
             vec![],
             vec![""],
@@ -341,19 +403,26 @@ mod tests {
             vec!["--unknown"],
             vec!["goal", "--max-workers"],
         ] {
-            assert!(parse(&args(&values), None).is_err(), "{values:?}");
+            assert!(
+                parse(&args(&values), None, || Ok(None)).is_err(),
+                "{values:?}"
+            );
         }
         assert!(
-            matches!(parse(&args(&["--", "--literal goal"]), None).unwrap().1, RunConfig::New { goal, .. } if goal == "--literal goal")
+            matches!(parse(&args(&["--", "--literal goal"]), None, || Ok(None)).unwrap().1, RunConfig::New { goal, .. } if goal == "--literal goal")
         );
         assert!(matches!(
-            parse(&args(&["--resume", "--no-attach"]), Some("invalid"))
-                .unwrap()
-                .1,
+            parse(&args(&["--resume", "--no-attach"]), Some("invalid"), || Ok(
+                None
+            ))
+            .unwrap()
+            .1,
             RunConfig::Resume
         ));
         assert_eq!(
-            parse(&args(&["goal", "--check", ""]), None).unwrap().0,
+            parse(&args(&["goal", "--check", ""]), None, || Ok(None))
+                .unwrap()
+                .0,
             args(&["--check", ""])
         );
         for values in [
@@ -362,7 +431,7 @@ mod tests {
             vec!["--resume", "--spec", "file"],
             vec!["--resume", "--run-budget-min", "2"],
         ] {
-            assert!(parse(&args(&values), None).is_err());
+            assert!(parse(&args(&values), None, || Ok(None)).is_err());
         }
     }
 
@@ -378,9 +447,14 @@ mod tests {
         for raw in ["", " ", "-1", "1.5", "NaN", "Infinity", "2x"] {
             assert!(run_budget(Some(raw)).is_err());
         }
-        assert!(parse(&args(&["goal", "--run-budget-min"]), Some("20")).is_err());
+        assert!(
+            parse(&args(&["goal", "--run-budget-min"]), Some("20"), || Ok(
+                None
+            ))
+            .is_err()
+        );
         assert!(matches!(
-            parse(&args(&["goal"]), Some("0")).unwrap().1,
+            parse(&args(&["goal"]), Some("0"), || Ok(None)).unwrap().1,
             RunConfig::New { budget_min: 0, .. }
         ));
     }

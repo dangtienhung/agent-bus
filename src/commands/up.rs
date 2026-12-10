@@ -1,5 +1,7 @@
 use crate::commands::args::{flag, int_opt, nonnegative_int_opt, opt};
 use crate::commands::run::RunConfig;
+use crate::core::adapters::{BYPASS_CLAUDE_WORKER_ARGS, SAFE_CLAUDE_WORKER_ARGS};
+use crate::core::config::{self, ProjectConfig};
 use crate::core::context::{paths, self_exe, Paths, BUS_DIR_NAME};
 use crate::core::db::{open_db, set_meta, DEFAULT_STARTUP_STALL_SEC};
 use crate::core::workers::DEFAULT_TASK_BUDGET_MIN;
@@ -16,11 +18,157 @@ use std::process::{Command, Stdio};
 pub const BYPASS_CODEX_ARGS: &str = "--dangerously-bypass-approvals-and-sandbox";
 pub const SAFE_CODEX_ARGS: &str = "-s workspace-write -a never";
 pub const DEFAULT_CHECK_TIMEOUT_SEC: u64 = 600;
-pub const BYPASS_CLAUDE_ARGS: &str = "--dangerously-skip-permissions";
+pub const BYPASS_CLAUDE_ARGS: &str = BYPASS_CLAUDE_WORKER_ARGS;
 
-pub fn is_safe_mode(args: &[String]) -> bool {
-    flag(args, "--safe") || std::env::var("AGENT_BUS_SAFE_MODE").as_deref() == Ok("1")
+#[derive(Debug, PartialEq, Eq)]
+struct SessionSettings {
+    layout: String,
+    max_workers: u32,
+    max_rounds: u32,
+    check_cmd: String,
+    task_budget_min: i64,
+    safe: bool,
+    codex_bin: String,
+    claude_bin: String,
+    codex_args: String,
+    claude_worker_args: String,
+    role_implementer: String,
+    role_reviewer: String,
 }
+
+fn session_settings(
+    args: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+    file: Option<&ProjectConfig>,
+) -> anyhow::Result<SessionSettings> {
+    let defaults = ProjectConfig::default();
+    let file = file.unwrap_or(&defaults);
+    file.validate()
+        .map_err(|error| anyhow::anyhow!("agent-bus.toml: {error}"))?;
+    let limit = |option, variable, value: Option<u32>| -> anyhow::Result<u32> {
+        let cli = opt(args, option, None);
+        let env_value = env(variable);
+        let name = if cli.is_none() && env_value.is_some() {
+            format!("{option} / {variable}")
+        } else {
+            option.into()
+        };
+        let raw = config::resolve(cli, env_value, value.map(|n| n.to_string()), "3".into());
+        Ok(int_opt(&[name.clone(), raw], &name, 3)?.try_into()?)
+    };
+    let safe = config::resolve(
+        flag(args, "--safe").then_some(true),
+        env("AGENT_BUS_SAFE_MODE").map(|raw| raw == "1"),
+        file.session.safe,
+        false,
+    );
+    let codex = file.agents.get("codex");
+    let claude = file.agents.get("claude");
+    Ok(SessionSettings {
+        layout: layout(
+            args,
+            env("AGENT_BUS_LAYOUT")
+                .or_else(|| file.session.layout.clone())
+                .as_deref(),
+        )?,
+        max_workers: limit(
+            "--max-workers",
+            "AGENT_BUS_MAX_WORKERS",
+            file.session.max_workers,
+        )?,
+        max_rounds: limit(
+            "--max-rounds",
+            "AGENT_BUS_MAX_ROUNDS",
+            file.session.max_rounds,
+        )?,
+        check_cmd: config::resolve(
+            opt(args, "--check", None),
+            env("AGENT_BUS_CHECK_CMD"),
+            file.session.check.clone(),
+            String::new(),
+        )
+        .trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+        .to_owned(),
+        task_budget_min: {
+            let env = env("AGENT_BUS_TASK_BUDGET_MIN");
+            if flag(args, "--task-budget-min") || env.is_some() {
+                task_budget(args, env.as_deref())?
+            } else {
+                file.session
+                    .task_budget_min
+                    .map(|n| n as i64)
+                    .unwrap_or(DEFAULT_TASK_BUDGET_MIN)
+            }
+        },
+        safe,
+        codex_bin: config::resolve(
+            None,
+            env("AGENT_BUS_CODEX_BIN"),
+            codex.and_then(|a| a.bin.clone()),
+            "codex".into(),
+        ),
+        claude_bin: config::resolve(
+            None,
+            env("AGENT_BUS_CLAUDE_BIN"),
+            claude.and_then(|a| a.bin.clone()),
+            "claude".into(),
+        ),
+        codex_args: config::resolve(
+            None,
+            env("AGENT_BUS_CODEX_ARGS"),
+            codex.and_then(|a| a.args.clone()),
+            if safe {
+                SAFE_CODEX_ARGS
+            } else {
+                BYPASS_CODEX_ARGS
+            }
+            .into(),
+        ),
+        claude_worker_args: claude.and_then(|a| a.args.clone()).unwrap_or_else(|| {
+            if safe {
+                SAFE_CLAUDE_WORKER_ARGS
+            } else {
+                BYPASS_CLAUDE_ARGS
+            }
+            .into()
+        }),
+        role_implementer: file
+            .roles
+            .implementer
+            .clone()
+            .unwrap_or_else(|| "codex".into()),
+        role_reviewer: file.roles.reviewer.clone().unwrap_or_default(),
+    })
+}
+
+impl SessionSettings {
+    fn meta_pairs(&self) -> [(&'static str, String); 12] {
+        [
+            ("layout", self.layout.clone()),
+            ("max_workers", self.max_workers.to_string()),
+            ("max_rounds", self.max_rounds.to_string()),
+            ("check_cmd", self.check_cmd.clone()),
+            ("task_budget_min", self.task_budget_min.to_string()),
+            (
+                "permission_mode",
+                if self.safe { "safe" } else { "bypass" }.into(),
+            ),
+            ("codex_bin", self.codex_bin.clone()),
+            ("claude_bin", self.claude_bin.clone()),
+            ("codex_args", self.codex_args.clone()),
+            ("claude_worker_args", self.claude_worker_args.clone()),
+            ("role_implementer", self.role_implementer.clone()),
+            ("role_reviewer", self.role_reviewer.clone()),
+        ]
+    }
+}
+
+fn bypasses_permissions(args: &str) -> bool {
+    [BYPASS_CODEX_ARGS, BYPASS_CLAUDE_ARGS]
+        .iter()
+        .any(|flag| args.contains(flag))
+}
+
 pub fn attach(tmux_bin: &str, socket: Option<&str>, session: &str) {
     let inside = std::env::var_os("TMUX").is_some_and(|s| !s.is_empty());
     let mut command = Command::new(tmux_bin);
@@ -234,7 +382,7 @@ pub fn up(args: &[String]) -> anyhow::Result<()> {
 }
 
 pub(super) fn start_session(args: &[String], run: Option<RunConfig>) -> anyhow::Result<()> {
-    let layout = layout(args, std::env::var("AGENT_BUS_LAYOUT").ok().as_deref())?;
+    layout(args, std::env::var("AGENT_BUS_LAYOUT").ok().as_deref())?;
     for bin in ["tmux", "git"] {
         if !which(bin) {
             anyhow::bail!(
@@ -243,8 +391,9 @@ pub(super) fn start_session(args: &[String], run: Option<RunConfig>) -> anyhow::
         }
     }
     let codex_bin = std::env::var("AGENT_BUS_CODEX_BIN").unwrap_or_else(|_| "codex".into());
-    let claude_bin = std::env::var("AGENT_BUS_CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
-    for bin in [&codex_bin, &claude_bin] {
+    let claude_bin_before_file =
+        std::env::var("AGENT_BUS_CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
+    for bin in [&codex_bin, &claude_bin_before_file] {
         if !which(bin) {
             eprintln!("⚠ '{bin}' was not found in PATH.");
         }
@@ -306,23 +455,51 @@ pub(super) fn start_session(args: &[String], run: Option<RunConfig>) -> anyhow::
         }
         return Ok(());
     }
+    let file = config::load(root_path)?;
+    if file.is_some() {
+        println!("Using agent-bus.toml.");
+    }
+    let settings = session_settings(args, &|key| std::env::var(key).ok(), file.as_ref())?;
+    let SessionSettings {
+        max_workers,
+        max_rounds,
+        safe,
+        ref layout,
+        ref check_cmd,
+        ref claude_bin,
+        ..
+    } = settings;
+    for (resolved, original) in [
+        (&settings.codex_bin, &codex_bin),
+        (claude_bin, &claude_bin_before_file),
+    ] {
+        if resolved != original && !which(resolved) {
+            eprintln!("⚠ '{resolved}' was not found in PATH.");
+        }
+    }
+    if safe {
+        for (name, args) in [
+            (
+                "codex_args (AGENT_BUS_CODEX_ARGS / agents.codex.args)",
+                &settings.codex_args,
+            ),
+            (
+                "claude_worker_args (agents.claude.args)",
+                &settings.claude_worker_args,
+            ),
+        ] {
+            if bypasses_permissions(args) {
+                eprintln!(
+                    "⚠ {name} contains a permission-bypass flag that overrides safe-mode defaults."
+                );
+            }
+        }
+    }
     let db = open_db(&dir)?;
     let cli = self_exe()?.to_string_lossy().into_owned();
-    let max_workers: u32 = int_opt(args, "--max-workers", 3)?.try_into()?;
-    let max_rounds: u32 = int_opt(args, "--max-rounds", 3)?.try_into()?;
-    let safe = is_safe_mode(args);
-    let check_cmd = opt(args, "--check", None)
-        .or_else(|| std::env::var("AGENT_BUS_CHECK_CMD").ok())
-        .unwrap_or_default()
-        .trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
-        .to_owned();
     let timeout = check_timeout(std::env::var("AGENT_BUS_CHECK_TIMEOUT_SEC").ok().as_deref())?;
     let startup_stall =
         startup_stall_timeout(std::env::var("AGENT_BUS_STARTUP_STALL_SEC").ok().as_deref())?;
-    let task_budget = task_budget(
-        args,
-        std::env::var("AGENT_BUS_TASK_BUDGET_MIN").ok().as_deref(),
-    )?;
     let run_prompt = if let Some(config) = &run {
         let (run_branch, prompt) = config.prepare(&db, root_path, &p, &branch)?;
         branch = run_branch;
@@ -338,23 +515,8 @@ pub(super) fn start_session(args: &[String], run: Option<RunConfig>) -> anyhow::
     let meta = [
         ("root", root.clone()),
         ("main_branch", branch.clone()),
-        ("max_workers", max_workers.to_string()),
-        ("max_rounds", max_rounds.to_string()),
         ("cli", cli.clone()),
         ("tmux_bin", tmux_bin.clone()),
-        ("codex_bin", codex_bin),
-        ("claude_bin", claude_bin.clone()),
-        (
-            "codex_args",
-            std::env::var("AGENT_BUS_CODEX_ARGS").unwrap_or_else(|_| {
-                if safe {
-                    SAFE_CODEX_ARGS
-                } else {
-                    BYPASS_CODEX_ARGS
-                }
-                .into()
-            }),
-        ),
         (
             "codex_trust",
             std::env::var("AGENT_BUS_CODEX_TRUST").unwrap_or_else(|_| "1".into()),
@@ -365,17 +527,10 @@ pub(super) fn start_session(args: &[String], run: Option<RunConfig>) -> anyhow::
         ),
         ("path_env", std::env::var("PATH").unwrap_or_default()),
         ("session", session.clone()),
-        ("layout", layout.clone()),
-        (
-            "permission_mode",
-            if safe { "safe" } else { "bypass" }.into(),
-        ),
-        ("check_cmd", check_cmd.clone()),
         ("check_timeout_sec", timeout.to_string()),
         ("startup_stall_sec", startup_stall.to_string()),
-        ("task_budget_min", task_budget.to_string()),
     ];
-    for (k, v) in meta {
+    for (k, v) in meta.into_iter().chain(settings.meta_pairs()) {
         set_meta(&db, k, &v)?;
     }
     fs::write(
@@ -384,7 +539,7 @@ pub(super) fn start_session(args: &[String], run: Option<RunConfig>) -> anyhow::
             max_workers,
             max_rounds,
             main_branch: &branch,
-            check_cmd: Some(&check_cmd),
+            check_cmd: Some(check_cmd),
             run: run_prompt,
         }),
     )?;
@@ -411,7 +566,7 @@ pub(super) fn start_session(args: &[String], run: Option<RunConfig>) -> anyhow::
         .mode(0o755)
         .open(&lead_file)?;
     script
-        .write_all(lead_script(&root, &dir_text, &cli, &claude_bin, &claude_args, &p).as_bytes())?;
+        .write_all(lead_script(&root, &dir_text, &cli, claude_bin, &claude_args, &p).as_bytes())?;
     tmux.must(&[
         "new-session",
         "-d",
@@ -515,7 +670,283 @@ pub(super) fn start_session(args: &[String], run: Option<RunConfig>) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::db::get_meta;
     use crate::infra::shell::{run, RunOptions};
+
+    #[test]
+    fn detects_bypass_flags_and_example_keeps_safe_permission_defaults() {
+        for args in [
+            BYPASS_CODEX_ARGS,
+            BYPASS_CLAUDE_ARGS,
+            "--model fast --dangerously-skip-permissions",
+        ] {
+            assert!(bypasses_permissions(args));
+        }
+        for args in ["", SAFE_CODEX_ARGS, SAFE_CLAUDE_WORKER_ARGS, "--model fast"] {
+            assert!(!bypasses_permissions(args));
+        }
+        let mut file: ProjectConfig =
+            toml::from_str(include_str!("../../agent-bus.example.toml")).unwrap();
+        for cli in [false, true] {
+            file.session.safe = Some(!cli);
+            let args = if cli { vec!["--safe".into()] } else { vec![] };
+            let settings = session_settings(&args, &|_| None, Some(&file)).unwrap();
+            assert!(settings.safe);
+            assert_eq!(settings.codex_args, SAFE_CODEX_ARGS);
+            assert_eq!(settings.claude_worker_args, SAFE_CLAUDE_WORKER_ARGS);
+        }
+    }
+
+    #[test]
+    fn invalid_limit_environment_names_the_variable_but_cli_errors_stay_unchanged() {
+        for (flag, variable) in [
+            ("--max-workers", "AGENT_BUS_MAX_WORKERS"),
+            ("--max-rounds", "AGENT_BUS_MAX_ROUNDS"),
+        ] {
+            let error = session_settings(&[], &|key| (key == variable).then(|| "bad".into()), None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(flag) && error.contains(variable), "{error}");
+            let error = session_settings(&[flag.into(), "bad".into()], &|_| None, None)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                format!("{flag} must be a positive integer (got 'bad').")
+            );
+        }
+    }
+
+    #[test]
+    fn session_settings_prefer_cli_then_env_then_file_then_defaults() {
+        let mut expected = SessionSettings {
+            layout: "background".into(),
+            max_workers: 3,
+            max_rounds: 3,
+            check_cmd: "".into(),
+            task_budget_min: 60,
+            safe: false,
+            codex_bin: "codex".into(),
+            claude_bin: "claude".into(),
+            codex_args: BYPASS_CODEX_ARGS.into(),
+            claude_worker_args: BYPASS_CLAUDE_ARGS.into(),
+            role_implementer: "codex".into(),
+            role_reviewer: "".into(),
+        };
+        assert_eq!(session_settings(&[], &|_| None, None).unwrap(), expected);
+        let file: ProjectConfig = toml::from_str(
+            r#"
+[session]
+max_workers = 5
+max_rounds = 6
+check = " \uFEFF file-check \n"
+task_budget_min = 7
+layout = "split"
+safe = true
+[agents.codex]
+bin = "file-codex"
+args = "--file-codex"
+[agents.claude]
+bin = "file-claude"
+args = "--file-claude"
+[roles]
+implementer = "claude"
+reviewer = "codex"
+"#,
+        )
+        .unwrap();
+        expected.layout = "split".into();
+        expected.max_workers = 5;
+        expected.max_rounds = 6;
+        expected.check_cmd = "file-check".into();
+        expected.task_budget_min = 7;
+        expected.safe = true;
+        expected.codex_bin = "file-codex".into();
+        expected.claude_bin = "file-claude".into();
+        expected.codex_args = "--file-codex".into();
+        expected.claude_worker_args = "--file-claude".into();
+        expected.role_implementer = "claude".into();
+        expected.role_reviewer = "codex".into();
+        assert_eq!(
+            session_settings(&[], &|_| None, Some(&file)).unwrap(),
+            expected
+        );
+        let env = |key: &str| {
+            [
+                ("AGENT_BUS_LAYOUT", "background"),
+                ("AGENT_BUS_MAX_WORKERS", "8"),
+                ("AGENT_BUS_MAX_ROUNDS", "9"),
+                ("AGENT_BUS_CHECK_CMD", " env-check \n"),
+                ("AGENT_BUS_TASK_BUDGET_MIN", "10"),
+                ("AGENT_BUS_SAFE_MODE", "0"),
+                ("AGENT_BUS_CODEX_BIN", "env-codex"),
+                ("AGENT_BUS_CLAUDE_BIN", "env-claude"),
+                ("AGENT_BUS_CODEX_ARGS", ""),
+                ("AGENT_BUS_CLAUDE_ARGS", "--lead-only"),
+            ]
+            .into_iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.into())
+        };
+        expected.layout = "background".into();
+        expected.max_workers = 8;
+        expected.max_rounds = 9;
+        expected.check_cmd = "env-check".into();
+        expected.task_budget_min = 10;
+        expected.safe = false;
+        expected.codex_bin = "env-codex".into();
+        expected.claude_bin = "env-claude".into();
+        expected.codex_args = "".into();
+        assert_eq!(session_settings(&[], &env, Some(&file)).unwrap(), expected);
+        let args = [
+            "--layout",
+            "split",
+            "--max-workers",
+            "2",
+            "--max-rounds",
+            "4",
+            "--check",
+            " cli-check ",
+            "--task-budget-min",
+            "0",
+            "--safe",
+        ]
+        .map(String::from);
+        expected.layout = "split".into();
+        expected.max_workers = 2;
+        expected.max_rounds = 4;
+        expected.check_cmd = "cli-check".into();
+        expected.task_budget_min = 0;
+        expected.safe = true;
+        assert_eq!(
+            session_settings(&args, &env, Some(&file)).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn safe_modes_respect_explicit_false_and_choose_default_worker_args() {
+        let mut file = ProjectConfig::default();
+        for (file_safe, env_safe, cli_safe, expected) in [
+            (None, None, false, false),
+            (Some(true), None, false, true),
+            (Some(true), Some("0"), false, false),
+            (Some(true), Some(""), false, false),
+            (Some(false), Some("1"), false, true),
+            (Some(false), Some("0"), true, true),
+        ] {
+            file.session.safe = file_safe;
+            let args = if cli_safe {
+                vec!["--safe".into()]
+            } else {
+                vec![]
+            };
+            let settings = session_settings(
+                &args,
+                &|key| {
+                    (key == "AGENT_BUS_SAFE_MODE")
+                        .then_some(env_safe)
+                        .flatten()
+                        .map(String::from)
+                },
+                Some(&file),
+            )
+            .unwrap();
+            assert_eq!(settings.safe, expected);
+            assert_eq!(
+                settings.codex_args,
+                if expected {
+                    SAFE_CODEX_ARGS
+                } else {
+                    BYPASS_CODEX_ARGS
+                }
+            );
+            assert_eq!(
+                settings.claude_worker_args,
+                if expected {
+                    SAFE_CLAUDE_WORKER_ARGS
+                } else {
+                    BYPASS_CLAUDE_ARGS
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn removed_file_keys_overwrite_old_session_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(dir.path()).unwrap();
+        let file: ProjectConfig = toml::from_str(
+            "[roles]\nimplementer='claude'\nreviewer='codex'\n[agents.claude]\nargs=''\n",
+        )
+        .unwrap();
+        for (key, value) in session_settings(&[], &|_| None, Some(&file))
+            .unwrap()
+            .meta_pairs()
+        {
+            set_meta(&db, key, &value).unwrap();
+        }
+        assert_eq!(
+            get_meta(&db, "claude_worker_args").unwrap().as_deref(),
+            Some("")
+        );
+        for (key, value) in session_settings(&[], &|_| None, None).unwrap().meta_pairs() {
+            set_meta(&db, key, &value).unwrap();
+        }
+        for (key, value) in [
+            ("role_implementer", "codex"),
+            ("role_reviewer", ""),
+            ("claude_worker_args", BYPASS_CLAUDE_ARGS),
+        ] {
+            assert_eq!(get_meta(&db, key).unwrap().as_deref(), Some(value));
+        }
+    }
+
+    #[test]
+    fn project_file_resolution_smoke_from_a_nested_git_directory_without_tmux() {
+        let dir = tempfile::tempdir().unwrap();
+        let init = run(
+            "git",
+            &["init", "-q"],
+            &RunOptions {
+                cwd: Some(dir.path()),
+                ..Default::default()
+            },
+        );
+        assert!(init.ok, "{}", init.stderr);
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let source = "[session]\nmax_workers=2\nmax_rounds=4\nsafe=true\ntask_budget_min=0\n[roles]\nreviewer='claude'\n[agents.claude]\nbin='project-claude'\n";
+        let path = dir.path().join("agent-bus.toml");
+        fs::write(&path, source).unwrap();
+        let root = git_root(&nested).unwrap();
+        let file = config::load(Path::new(&root)).unwrap().unwrap();
+        let settings = session_settings(&[], &|_| None, Some(&file)).unwrap();
+        assert_eq!(settings.max_workers, 2);
+        assert_eq!(settings.max_rounds, 4);
+        assert!(settings.safe);
+        assert_eq!(settings.task_budget_min, 0);
+        assert_eq!(settings.claude_bin, "project-claude");
+        assert_eq!(settings.role_reviewer, "claude");
+        assert!(!dir.path().join(BUS_DIR_NAME).exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        for (source, key) in [
+            ("[session]\nmax_workers=0", "session.max_workers"),
+            ("[session]\nmax_rounds=0", "session.max_rounds"),
+            (
+                "[session]\ntask_budget_min=9223372036854775808",
+                "session.task_budget_min",
+            ),
+        ] {
+            fs::write(&path, source).unwrap();
+            let error = config::load(Path::new(&root)).unwrap_err().to_string();
+            assert!(
+                error.contains("agent-bus.toml") && error.contains(key),
+                "{error}"
+            );
+            assert!(!dir.path().join(BUS_DIR_NAME).exists());
+        }
+    }
 
     #[test]
     fn layouts_validate_cli_env_and_default() {
@@ -638,7 +1069,11 @@ mod tests {
             },
         );
         assert!(parsed.ok, "{}", parsed.stderr);
-        assert!(is_safe_mode(&["--safe".into()]));
+        assert!(
+            session_settings(&["--safe".into()], &|_| None, None)
+                .unwrap()
+                .safe
+        );
     }
 
     #[test]
