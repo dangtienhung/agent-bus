@@ -1,5 +1,5 @@
 use anyhow::Context;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap, fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::Path,
 };
@@ -38,6 +38,87 @@ pub struct RolesConfig {
 pub struct AgentConfig {
     pub bin: Option<String>,
     pub args: Option<String>,
+    pub adapter: Option<String>,
+    pub command: Option<Vec<String>>,
+    pub env: Option<BTreeMap<String, String>>,
+    pub turn_end: Option<String>,
+    pub idle_after_sec: Option<u64>,
+    pub mcp_config: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct GenericAgent {
+    pub command: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub mcp_config: Option<serde_json::Value>,
+    pub turn_end: String,
+    pub idle_after_sec: u64,
+}
+
+/// Visit only template-shaped tokens; JSON and other braces remain literal.
+pub(super) fn substitute(text: &str, mut replace: impl FnMut(&str) -> String) -> String {
+    let mut result = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('{') {
+        result.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let token = rest[1..].find(|c: char| !(c.is_ascii_lowercase() || c == '_'));
+        if let Some(end) = token.filter(|end| *end > 0 && rest.as_bytes()[end + 1] == b'}') {
+            result.push_str(&replace(&rest[..end + 2]));
+            rest = &rest[end + 2..];
+        } else {
+            result.push('{');
+            rest = &rest[1..];
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
+fn validate_template(text: &str, key: &str, has_mcp: bool) -> anyhow::Result<()> {
+    let mut error = None;
+    substitute(text, |token| {
+        if !matches!(
+            token,
+            "{cli}"
+                | "{agent}"
+                | "{bus_dir}"
+                | "{worktree}"
+                | "{mcp_config}"
+                | "{prompt}"
+                | "{rules}"
+                | "{hook_stop}"
+                | "{hook_busy}"
+        ) {
+            error = Some(format!("{key}: unknown placeholder {token}"));
+        } else if token == "{mcp_config}" && !has_mcp {
+            error = Some(format!("{key}: {{mcp_config}} requires mcp_config"));
+        }
+        token.into()
+    });
+    if let Some(error) = error {
+        anyhow::bail!("{error}");
+    }
+    Ok(())
+}
+
+fn validate_json(value: &serde_json::Value, key: &str, has_mcp: bool) -> anyhow::Result<()> {
+    match value {
+        serde_json::Value::String(text) => validate_template(text, key, has_mcp)?,
+        serde_json::Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                validate_json(item, &format!("{key}[{index}]"), has_mcp)?;
+            }
+        }
+        serde_json::Value::Object(items) => {
+            for (name, item) in items {
+                validate_template(name, key, has_mcp)?;
+                validate_json(item, &format!("{key}.{name}"), has_mcp)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 pub fn load(root: &Path) -> anyhow::Result<Option<ProjectConfig>> {
@@ -107,18 +188,136 @@ impl ProjectConfig {
         ] {
             if let Some(kind) = value {
                 anyhow::ensure!(
-                    matches!(kind.as_str(), "codex" | "claude" | "gemini"),
-                    "{key} must be codex, claude or gemini (got '{kind}')"
+                    matches!(kind.as_str(), "codex" | "claude" | "gemini")
+                        || self
+                            .agents
+                            .get(kind)
+                            .is_some_and(|a| a.adapter.as_deref() == Some("generic")),
+                    "{key} must be codex, claude, gemini or a defined generic agent (got '{kind}')"
                 );
             }
         }
-        for kind in self.agents.keys() {
+        for (name, agent) in &self.agents {
+            let key = format!("agents.{name}");
             anyhow::ensure!(
-                matches!(kind.as_str(), "codex" | "claude" | "gemini"),
-                "agents.{kind} is unknown; expected codex, claude or gemini"
+                !name.is_empty()
+                    && name.len() <= 32
+                    && name.as_bytes()[0].is_ascii_lowercase()
+                    && name
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'),
+                "{key}: name must match [a-z][a-z0-9_]*"
             );
+            anyhow::ensure!(
+                !matches!(name.as_str(), "lead" | "bus"),
+                "{key}: name is reserved"
+            );
+            if matches!(name.as_str(), "codex" | "claude" | "gemini") {
+                for (field, present) in [
+                    ("adapter", agent.adapter.is_some()),
+                    ("command", agent.command.is_some()),
+                    ("env", agent.env.is_some()),
+                    ("turn_end", agent.turn_end.is_some()),
+                    ("idle_after_sec", agent.idle_after_sec.is_some()),
+                    ("mcp_config", agent.mcp_config.is_some()),
+                ] {
+                    anyhow::ensure!(
+                        !present,
+                        "{key}.{field} is only valid with adapter = \"generic\""
+                    );
+                }
+                continue;
+            }
+            anyhow::ensure!(
+                agent.adapter.is_some(),
+                "{key} is unknown; expected codex, claude, gemini or adapter = \"generic\""
+            );
+            anyhow::ensure!(
+                agent.adapter.as_deref() == Some("generic"),
+                "{key}.adapter must be generic"
+            );
+            anyhow::ensure!(
+                agent.bin.is_none(),
+                "{key}.bin is not valid with adapter = \"generic\"; use command"
+            );
+            anyhow::ensure!(
+                agent.args.is_none(),
+                "{key}.args is not valid with adapter = \"generic\"; use command"
+            );
+            let command = agent.command.as_deref().unwrap_or_default();
+            anyhow::ensure!(
+                !command.is_empty() && !command[0].is_empty(),
+                "{key}.command requires a non-empty command[0]"
+            );
+            anyhow::ensure!(
+                command
+                    .iter()
+                    .map(|s| s.matches("{prompt}").count())
+                    .sum::<usize>()
+                    == 1,
+                "{key}.command must contain {{prompt}} exactly once"
+            );
+            for (index, text) in command.iter().enumerate() {
+                validate_template(
+                    text,
+                    &format!("{key}.command[{index}]"),
+                    agent.mcp_config.is_some(),
+                )?;
+            }
+            for (name, text) in agent.env.iter().flatten() {
+                anyhow::ensure!(
+                    !name.is_empty()
+                        && (name.as_bytes()[0].is_ascii_uppercase() || name.starts_with('_'))
+                        && name
+                            .bytes()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+                        && !matches!(name.as_str(), "AGENT_BUS_DIR" | "AGENT_NAME"),
+                    "{key}.env.{name}: invalid or reserved environment key"
+                );
+                validate_template(
+                    text,
+                    &format!("{key}.env.{name}"),
+                    agent.mcp_config.is_some(),
+                )?;
+            }
+            let turn_end = agent.turn_end.as_deref().unwrap_or("idle");
+            anyhow::ensure!(
+                matches!(turn_end, "idle" | "hook"),
+                "{key}.turn_end must be idle or hook"
+            );
+            anyhow::ensure!(
+                agent.idle_after_sec.is_none_or(|n| (1..=3600).contains(&n)),
+                "{key}.idle_after_sec must be between 1 and 3600"
+            );
+            anyhow::ensure!(
+                turn_end != "hook" || agent.idle_after_sec.is_none(),
+                "{key}.idle_after_sec is only valid with turn_end = \"idle\""
+            );
+            if let Some(value) = &agent.mcp_config {
+                anyhow::ensure!(value.is_object(), "{key}.mcp_config must be a table");
+                validate_json(value, &format!("{key}.mcp_config"), true)?;
+            }
         }
         Ok(())
+    }
+
+    pub fn generic_agents(&self) -> BTreeMap<String, GenericAgent> {
+        self.agents
+            .iter()
+            .filter(|(_, agent)| agent.adapter.as_deref() == Some("generic"))
+            .map(|(name, agent)| {
+                (
+                    name.clone(),
+                    GenericAgent {
+                        command: agent.command.clone().unwrap_or_default(),
+                        env: agent.env.clone().unwrap_or_default(),
+                        mcp_config: agent.mcp_config.clone(),
+                        turn_end: agent.turn_end.clone().unwrap_or_else(|| "idle".into()),
+                        idle_after_sec: agent.idle_after_sec.unwrap_or(30),
+                    },
+                )
+            })
+            .collect()
     }
 
     /// Only explicitly configured values contribute metadata. Wiring must keep CLI and
@@ -159,6 +358,12 @@ impl ProjectConfig {
             ("role_reviewer", self.roles.reviewer.clone()),
             ("role_planner", self.roles.planner.clone()),
             ("role_tester", self.roles.tester.clone()),
+            (
+                "generic_agents",
+                (!self.generic_agents().is_empty()).then(|| {
+                    serde_json::to_string(&self.generic_agents()).expect("generic agent JSON")
+                }),
+            ),
         ]
         .into_iter()
         .filter_map(|(key, value)| value.map(|value| (key, value)))
@@ -175,6 +380,170 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("agent-bus.toml"), source).unwrap();
         root
+    }
+
+    #[test]
+    fn generic_definitions_validate_and_store_raw_templates_with_defaults() {
+        let root = fixture(
+            r#"
+[roles]
+implementer = "opencode"
+reviewer = "opencode"
+planner = "opencode"
+tester = "opencode"
+[agents.opencode]
+adapter = "generic"
+command = ["fake", "--p", "{prompt}"]
+env = { CONFIG = "{mcp_config}" }
+[agents.opencode.mcp_config]
+"{agent}" = { command = ["{cli}", "mcp"], env = { AGENT_BUS_DIR = "{bus_dir}" } }
+"#,
+        );
+        let config = load(root.path()).unwrap().unwrap();
+        let pairs = config.meta_pairs();
+        let json = pairs
+            .iter()
+            .find(|(key, _)| *key == "generic_agents")
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json.1).unwrap(),
+            serde_json::json!({
+                "opencode": {
+                    "command": ["fake", "--p", "{prompt}"],
+                    "env": {"CONFIG": "{mcp_config}"},
+                    "mcp_config": {"{agent}": {"command": ["{cli}", "mcp"], "env": {"AGENT_BUS_DIR": "{bus_dir}"}}},
+                    "turn_end": "idle", "idle_after_sec": 30
+                }
+            })
+        );
+        for role in ["implementer", "reviewer", "planner", "tester"] {
+            assert!(pairs
+                .iter()
+                .any(|(key, value)| *key == format!("role_{role}") && value == "opencode"));
+        }
+        let hook = fixture(
+            "[agents.opencode]\nadapter='generic'\ncommand=['fake','{prompt}']\nturn_end='hook'",
+        );
+        assert_eq!(
+            load(hook.path()).unwrap().unwrap().generic_agents()["opencode"].turn_end,
+            "hook"
+        );
+    }
+
+    #[test]
+    fn generic_validation_errors_name_the_file_and_offending_key() {
+        for (fields, key) in [
+            ("", "command"),
+            ("command=[]", "command"),
+            ("command=['','{prompt}']", "command"),
+            ("command=['fake']", "command"),
+            ("command=['{prompt}','{prompt}']", "command"),
+            ("command=['fake','--p={prompt}{prompt}']", "command"),
+            ("command=['fake','{promt}','{prompt}']", "command[1]"),
+            ("command=['fake','{prompt}']\nbin='fake'", "bin"),
+            ("command=['fake','{prompt}']\nargs='--x'", "args"),
+            ("command=['fake','{prompt}']\nturn_end='other'", "turn_end"),
+            (
+                "command=['fake','{prompt}']\nidle_after_sec=0",
+                "idle_after_sec",
+            ),
+            (
+                "command=['fake','{prompt}']\nidle_after_sec=3601",
+                "idle_after_sec",
+            ),
+            (
+                "command=['fake','{prompt}']\nturn_end='hook'\nidle_after_sec=1",
+                "idle_after_sec",
+            ),
+            ("command=['fake','{prompt}','{mcp_config}']", "command[2]"),
+            (
+                "command=['fake','{prompt}']\nenv={CONFIG='{mcp_config}'}",
+                "env.CONFIG",
+            ),
+            (
+                "command=['fake','{prompt}']\nenv={CONFIG='{typo}'}",
+                "env.CONFIG",
+            ),
+            (
+                "command=['fake','{prompt}']\nenv={AGENT_NAME='x'}",
+                "env.AGENT_NAME",
+            ),
+            (
+                "command=['fake','{prompt}']\nenv={AGENT_BUS_DIR='x'}",
+                "env.AGENT_BUS_DIR",
+            ),
+            ("command=['fake','{prompt}']\nenv={lower='x'}", "env.lower"),
+            (
+                "command=['fake','{prompt}']\nenv={'BAD-NAME'='x'}",
+                "env.BAD-NAME",
+            ),
+            ("command=['fake','{prompt}']\nenv={'1BAD'='x'}", "env.1BAD"),
+            (
+                "command=['fake','{prompt}']\nmcp_config={key='{typo}'}",
+                "mcp_config.key",
+            ),
+            (
+                "command=['fake','{prompt}']\nmcp_config={'{typo}'='x'}",
+                "mcp_config",
+            ),
+            ("command=['fake','{prompt}']\nmcp_config=[]", "mcp_config"),
+        ] {
+            let root = fixture(&format!("[agents.opencode]\nadapter='generic'\n{fields}"));
+            let error = load(root.path()).unwrap_err().to_string();
+            assert!(error.contains(&format!("agents.opencode.{key}")), "{error}");
+            assert!(error.contains(root.path().to_str().unwrap()), "{error}");
+        }
+        for name in [
+            "op-1",
+            "1op",
+            "Op",
+            "",
+            "abcdefghijklmnopqrstuvwxyzabcdefg",
+            "lead",
+            "bus",
+        ] {
+            let root = fixture(&format!(
+                "[agents.'{name}']\nadapter='generic'\ncommand=['fake','{{prompt}}']"
+            ));
+            assert!(load(root.path())
+                .unwrap_err()
+                .to_string()
+                .contains(&format!("agents.{name}")));
+        }
+        for (source, key) in [
+            (
+                "[agents.opencode]\ncommand=['fake','{prompt}']",
+                "agents.opencode",
+            ),
+            (
+                "[agents.opencode]\nadapter='other'",
+                "agents.opencode.adapter",
+            ),
+            ("[roles]\nimplementer='opencode'", "roles.implementer"),
+        ] {
+            assert!(load(fixture(source).path())
+                .unwrap_err()
+                .to_string()
+                .contains(key));
+        }
+        for builtin in ["codex", "claude", "gemini"] {
+            for (field, value) in [
+                ("adapter", "'generic'"),
+                ("command", "['fake','{prompt}']"),
+                ("env", "{}"),
+                ("mcp_config", "{}"),
+                ("turn_end", "'idle'"),
+                ("idle_after_sec", "30"),
+            ] {
+                let root = fixture(&format!("[agents.{builtin}]\n{field}={value}"));
+                assert!(load(root.path())
+                    .unwrap_err()
+                    .to_string()
+                    .contains(&format!("agents.{builtin}.{field}")));
+            }
+        }
+        let valid = fixture("[agents.opencode]\nadapter='generic'\ncommand=['fake','{prompt}', '{other1}', '{UPPER}', '{}']\nenv={_OK1='literal'}\nidle_after_sec=3600");
+        assert!(load(valid.path()).is_ok());
     }
 
     #[test]

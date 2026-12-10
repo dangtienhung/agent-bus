@@ -81,15 +81,16 @@ impl ReportReview {
 }
 
 pub fn reviewer_kind(
+    db: &Db,
     explicit: Option<&str>,
     role: Option<&str>,
-    implementer: AgentKind,
+    implementer: &AgentKind,
 ) -> anyhow::Result<AgentKind> {
     if let Some(value) = explicit.or(role.filter(|value| !value.is_empty())) {
-        return AgentKind::parse(value);
+        return AgentKind::resolve(db, value);
     }
     Ok(match implementer {
-        AgentKind::Codex | AgentKind::Gemini => AgentKind::Claude,
+        AgentKind::Codex | AgentKind::Gemini | AgentKind::Generic(_) => AgentKind::Claude,
         AgentKind::Claude => AgentKind::Codex,
     })
 }
@@ -312,6 +313,26 @@ mod tests {
     use crate::core::db::{create_task, get_task, open_db, NewTask};
 
     #[test]
+    fn generic_reviewers_resolve_and_generic_implementers_default_to_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(dir.path()).unwrap();
+        db::set_meta(&db, "generic_agents", r#"{"opencode":{"command":["fake","{prompt}"],"env":{},"mcp_config":null,"turn_end":"idle","idle_after_sec":30}}"#).unwrap();
+        let kind = AgentKind::Generic("opencode".into());
+        assert_eq!(
+            reviewer_kind(&db, None, None, &kind).unwrap(),
+            AgentKind::Claude
+        );
+        assert_eq!(
+            reviewer_kind(&db, None, Some("opencode"), &AgentKind::Codex).unwrap(),
+            kind
+        );
+        assert_eq!(
+            reviewer_kind(&db, Some("opencode"), Some("claude"), &AgentKind::Codex).unwrap(),
+            kind
+        );
+    }
+
+    #[test]
     fn plans_cannot_be_reviewed_but_test_tasks_use_the_implementation_guards() {
         let dir = tempfile::tempdir().unwrap();
         let db = db::open_db(dir.path()).unwrap();
@@ -352,18 +373,32 @@ mod tests {
     #[test]
     fn reviewer_kind_obeys_explicit_role_and_opposite_defaults() {
         use AgentKind::*;
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(dir.path()).unwrap();
         assert_eq!(
-            reviewer_kind(Some("codex"), Some("claude"), Codex).unwrap(),
+            reviewer_kind(&db, Some("codex"), Some("claude"), &Codex).unwrap(),
             Codex
         );
-        assert_eq!(reviewer_kind(None, Some("codex"), Codex).unwrap(), Codex);
-        assert_eq!(reviewer_kind(None, Some("claude"), Claude).unwrap(), Claude);
-        assert_eq!(reviewer_kind(None, Some(""), Codex).unwrap(), Claude);
-        assert_eq!(reviewer_kind(None, None, Claude).unwrap(), Codex);
-        assert_eq!(reviewer_kind(None, None, Gemini).unwrap(), Claude);
-        assert_eq!(reviewer_kind(Some("gemini"), None, Codex).unwrap(), Gemini);
-        assert_eq!(reviewer_kind(None, Some("gemini"), Claude).unwrap(), Gemini);
-        assert!(reviewer_kind(Some("unknown"), None, Codex).is_err());
+        assert_eq!(
+            reviewer_kind(&db, None, Some("codex"), &Codex).unwrap(),
+            Codex
+        );
+        assert_eq!(
+            reviewer_kind(&db, None, Some("claude"), &Claude).unwrap(),
+            Claude
+        );
+        assert_eq!(reviewer_kind(&db, None, Some(""), &Codex).unwrap(), Claude);
+        assert_eq!(reviewer_kind(&db, None, None, &Claude).unwrap(), Codex);
+        assert_eq!(reviewer_kind(&db, None, None, &Gemini).unwrap(), Claude);
+        assert_eq!(
+            reviewer_kind(&db, Some("gemini"), None, &Codex).unwrap(),
+            Gemini
+        );
+        assert_eq!(
+            reviewer_kind(&db, None, Some("gemini"), &Claude).unwrap(),
+            Gemini
+        );
+        assert!(reviewer_kind(&db, Some("unknown"), None, &Codex).is_err());
     }
 
     #[test]

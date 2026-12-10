@@ -117,7 +117,7 @@ fn claim_delivery(
         let steer = agent.status == AgentStatus::Busy;
         if steer
             && (agent.role == "lead"
-                || matches!(agent.kind.as_deref(), Some("claude" | "gemini"))
+                || !matches!(agent.kind.as_deref(), None | Some("codex"))
                 || !steer_workers)
         {
             return Ok(None);
@@ -150,6 +150,98 @@ fn claim_delivery(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancellation_wakes_busy_idle_generic_workers_and_claims_the_notice_without_steering() {
+        use crate::core::{
+            db::{self, NewMessage},
+            workers::wake_idle_generic_worker,
+        };
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_db(dir.path()).unwrap();
+        let fake = dir.path().join("tmux");
+        fs::write(&fake, "#!/bin/sh\nprintf '%s 0\\n' \"$4\"\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let tmux = crate::infra::tmux::Tmux::new(None, fake.to_string_lossy().into_owned());
+        db::set_meta(&db, "generic_agents", r#"{
+            "opencode":{"command":["fake","{prompt}"],"env":{},"mcp_config":null,"turn_end":"idle","idle_after_sec":30},
+            "hooked":{"command":["fake","{prompt}"],"env":{},"mcp_config":null,"turn_end":"hook","idle_after_sec":30}
+        }"#).unwrap();
+        for (name, kind, status, wakes) in [
+            ("opencode-1", "opencode", "busy", true),
+            ("old-1", "old", "busy", true),
+            ("hooked-1", "hooked", "busy", false),
+            ("claude-1", "claude", "busy", false),
+            ("opencode-2", "opencode", "stopped", false),
+        ] {
+            db.execute(
+                "INSERT INTO agents(name,role,kind,status,pane_id) VALUES(?,'worker',?,?,'%1')",
+                rusqlite::params![name, kind, status],
+            )
+            .unwrap();
+            let id = db::post_message(
+                &db,
+                &NewMessage {
+                    from: LEAD,
+                    to: name,
+                    kind: "task_cancelled",
+                    task_id: Some(5),
+                    body: "Stop working",
+                },
+            )
+            .unwrap();
+            wake_idle_generic_worker(&db, name).unwrap(); // The cancel_task path before deliver.
+            let claim = claim_delivery(&db, &tmux, name, false).unwrap();
+            if wakes {
+                let claim = claim.unwrap();
+                assert_eq!(claim.was, AgentStatus::Idle);
+                assert_eq!(claim.ids, [id]);
+                assert!(claim.text.contains("the lead cancelled task #5"));
+                assert!(undelivered(&db, name).unwrap().is_empty());
+            } else {
+                assert!(claim.is_none());
+                assert_eq!(undelivered(&db, name).unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn busy_generic_workers_hold_every_notice_without_steering() {
+        use crate::core::db::{self, NewMessage};
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_db(dir.path()).unwrap();
+        db.execute("INSERT INTO agents(name, role, kind, status, pane_id) VALUES('opencode-1', 'worker', 'opencode', 'busy', '%missing')", []).unwrap();
+        let tmux = crate::infra::tmux::Tmux::new(None, "missing-tmux-binary".into());
+        for kind in STEER_KINDS
+            .iter()
+            .copied()
+            .chain(["reminder", "task_assigned"])
+        {
+            db::post_message(
+                &db,
+                &NewMessage {
+                    from: LEAD,
+                    to: "opencode-1",
+                    kind,
+                    task_id: None,
+                    body: "Wait",
+                },
+            )
+            .unwrap();
+        }
+        assert!(claim_delivery(&db, &tmux, "opencode-1", true)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            undelivered(&db, "opencode-1").unwrap().len(),
+            STEER_KINDS.len() + 2
+        );
+        assert_eq!(
+            get_agent(&db, "opencode-1").unwrap().unwrap().status,
+            AgentStatus::Busy
+        );
+    }
+
     #[test]
     fn busy_claude_workers_leave_messages_for_the_stop_hook() {
         use crate::core::db::{self, NewMessage};

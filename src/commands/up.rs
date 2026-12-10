@@ -41,6 +41,7 @@ struct SessionSettings {
     role_reviewer: String,
     role_planner: String,
     role_tester: String,
+    generic_agents: String,
 }
 
 fn session_settings(
@@ -162,11 +163,12 @@ fn session_settings(
         role_reviewer: file.roles.reviewer.clone().unwrap_or_default(),
         role_planner: file.roles.planner.clone().unwrap_or_default(),
         role_tester: file.roles.tester.clone().unwrap_or_default(),
+        generic_agents: serde_json::to_string(&file.generic_agents())?,
     })
 }
 
 impl SessionSettings {
-    fn meta_pairs(&self) -> [(&'static str, String); 16] {
+    fn meta_pairs(&self) -> [(&'static str, String); 17] {
         [
             ("layout", self.layout.clone()),
             ("max_workers", self.max_workers.to_string()),
@@ -187,6 +189,7 @@ impl SessionSettings {
             ("role_reviewer", self.role_reviewer.clone()),
             ("role_planner", self.role_planner.clone()),
             ("role_tester", self.role_tester.clone()),
+            ("generic_agents", self.generic_agents.clone()),
         ]
     }
 }
@@ -525,6 +528,19 @@ pub(super) fn start_session(args: &[String], run: Option<RunConfig>) -> anyhow::
             eprintln!("⚠ '{resolved}' was not found in PATH.");
         }
     }
+    let generic_agents = file
+        .as_ref()
+        .map(ProjectConfig::generic_agents)
+        .unwrap_or_default();
+    for (name, definition) in &generic_agents {
+        let binary = &definition.command[0];
+        if !binary.contains('{') && !which(binary) {
+            eprintln!("⚠ '{binary}' was not found in PATH.");
+        }
+        if safe && bypasses_permissions(&definition.command.join(" ")) {
+            eprintln!("⚠ agents.{name}.command contains a permission-bypass flag that overrides safe-mode defaults.");
+        }
+    }
     if safe {
         for (name, args) in [
             (
@@ -596,6 +612,7 @@ pub(super) fn start_session(args: &[String], run: Option<RunConfig>) -> anyhow::
             main_branch: &branch,
             check_cmd: Some(check_cmd),
             run: run_prompt,
+            generic_agents: generic_agents.into_keys().collect(),
         }),
     )?;
     let dir_text = dir.to_string_lossy();
@@ -801,6 +818,7 @@ mod tests {
     #[test]
     fn session_settings_prefer_cli_then_env_then_file_then_defaults() {
         let mut expected = SessionSettings {
+            generic_agents: "{}".into(),
             layout: "background".into(),
             max_workers: 3,
             max_rounds: 3,
@@ -965,7 +983,7 @@ reviewer = "codex"
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(dir.path()).unwrap();
         let file: ProjectConfig = toml::from_str(
-            "[roles]\nimplementer='claude'\nreviewer='codex'\nplanner='gemini'\ntester='claude'\n[agents.claude]\nargs=''\n[agents.gemini]\nbin='custom-gemini'\nargs=''\n",
+            "[roles]\nimplementer='claude'\nreviewer='codex'\nplanner='gemini'\ntester='claude'\n[agents.claude]\nargs=''\n[agents.gemini]\nbin='custom-gemini'\nargs=''\n[agents.opencode]\nadapter='generic'\ncommand=['fake','{prompt}']\n",
         )
         .unwrap();
         for (key, value) in session_settings(&[], &|_| None, Some(&file))
@@ -986,10 +1004,15 @@ reviewer = "codex"
             get_meta(&db, "role_tester").unwrap().as_deref(),
             Some("claude")
         );
+        assert!(get_meta(&db, "generic_agents")
+            .unwrap()
+            .unwrap()
+            .contains("opencode"));
         for (key, value) in session_settings(&[], &|_| None, None).unwrap().meta_pairs() {
             set_meta(&db, key, &value).unwrap();
         }
         for (key, value) in [
+            ("generic_agents", "{}"),
             ("role_implementer", "codex"),
             ("role_reviewer", ""),
             ("role_planner", ""),

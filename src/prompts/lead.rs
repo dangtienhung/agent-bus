@@ -5,6 +5,7 @@ pub struct RunPromptOpts {
 
 pub struct LeadPromptOpts<'a> {
     pub max_workers: u32,
+    pub generic_agents: Vec<String>,
     pub max_rounds: u32,
     pub main_branch: &'a str,
     pub check_cmd: Option<&'a str>,
@@ -45,12 +46,20 @@ or with `failed` when the goal cannot be reached.
         main_branch,
         ..
     } = o;
+    let generic = if o.generic_agents.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nGeneric worker agents available in this session: {}. Pass their name as `agent`.\n",
+            o.generic_agents.join(", ")
+        )
+    };
     format!(
         r#"# agent-bus: you are the LEAD agent
 
 You coordinate Codex CLI, Claude Code or Gemini CLI worker agents through the `agent-bus` MCP server.
 Each worker runs in its own tmux pane (the user can watch every pane) and its own git worktree
-on branch `agent/<worker>`. Approved work is merged into `{main_branch}`.
+on branch `agent/<worker>`. Approved work is merged into `{main_branch}`.{generic}
 
 ## Workflow for every request from the user
 1. **Plan.** Read the code you need. Split the work into 1–{max_workers} independent tasks that touch
@@ -122,6 +131,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lead_prompt_lists_session_generic_agents() {
+        let opts = LeadPromptOpts {
+            max_workers: 3,
+            max_rounds: 3,
+            main_branch: "main",
+            check_cmd: None,
+            run: None,
+            generic_agents: vec!["opencode".into(), "cursor_agent".into()],
+        };
+        assert!(lead_prompt(&opts)
+            .contains("Generic worker agents available in this session: opencode, cursor_agent."));
+    }
+
+    #[test]
     fn run_section_is_optional_and_covers_stop_conditions() {
         let mut opts = LeadPromptOpts {
             max_workers: 3,
@@ -129,6 +152,7 @@ mod tests {
             main_branch: "main",
             check_cmd: Some("cargo test"),
             run: None,
+            generic_agents: vec![],
         };
         let interactive = lead_prompt(&opts);
         assert!(!interactive.contains("finish_run") && !interactive.contains("goal.md"));

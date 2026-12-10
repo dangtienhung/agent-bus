@@ -6,7 +6,7 @@ use crate::core::{
     },
     delivery::LEAD,
 };
-use crate::infra::{git, shell::shq};
+use crate::infra::{git, shell::shq, tmux::Tmux};
 use rusqlite::{params, Transaction, TransactionBehavior};
 use std::{
     collections::HashMap,
@@ -59,7 +59,7 @@ pub fn active_workers() -> anyhow::Result<Vec<Agent>> {
     Ok(workers)
 }
 
-fn next_name(c: &Ctx, kind: AgentKind) -> anyhow::Result<String> {
+fn next_name(c: &Ctx, kind: &AgentKind) -> anyhow::Result<String> {
     for n in 1_u64.. {
         let name = format!("{}-{n}", kind.as_str());
         let dir = paths(&c.dir).worktrees.join(&name);
@@ -72,8 +72,8 @@ fn next_name(c: &Ctx, kind: AgentKind) -> anyhow::Result<String> {
 }
 
 pub fn select_worker(
-    kind: AgentKind,
-    requested_kind: Option<AgentKind>,
+    kind: &AgentKind,
+    requested_kind: Option<&AgentKind>,
     worker: Option<&String>,
     excluded: Option<&str>,
 ) -> anyhow::Result<(String, String, &'static str)> {
@@ -90,6 +90,9 @@ pub fn select_worker(
             Some(agent.name.as_str()) != excluded,
             "The implementing worker {worker} cannot review its own task."
         );
+        if AgentKind::parse(agent.kind.as_deref().unwrap_or("codex")).is_err() {
+            adapters::generic_agent(&c.db(), &agent)?;
+        }
         let reuse = reusable(&agent);
         if !reuse.ok {
             anyhow::bail!(
@@ -145,7 +148,7 @@ pub fn select_worker(
     Ok(selected)
 }
 
-pub fn prepare_worker(kind: AgentKind) -> anyhow::Result<(Agent, String)> {
+pub fn prepare_worker(kind: &AgentKind) -> anyhow::Result<(Agent, String)> {
     let c = ctx()?;
     let name = next_name(c, kind)?;
     let branch = branch_for(&name);
@@ -383,58 +386,152 @@ fn observe(
     }
 }
 
-/// A working Codex or Claude redraws its pane all the time (spinner, elapsed time). A worker
+fn generic_idle_after_sec(db: &db::Db, agent: &Agent) -> anyhow::Result<Option<u64>> {
+    if agent.role != "worker" || AgentKind::parse(agent.kind.as_deref().unwrap_or("codex")).is_ok()
+    {
+        return Ok(None);
+    }
+    let definitions = adapters::generic_agents(db)?;
+    let definition = agent.kind.as_ref().and_then(|kind| definitions.get(kind));
+    Ok(definition
+        .is_none_or(|d| d.turn_end == "idle")
+        .then(|| definition.map_or(30, |d| d.idle_after_sec)))
+}
+
+/// Cancellation must reach an idle-mode worker even while its CLI is still running.
+pub(crate) fn wake_idle_generic_worker(db: &db::Db, name: &str) -> anyhow::Result<()> {
+    if let Some(agent) = db::get_agent(db, name)? {
+        if agent.status == AgentStatus::Busy && generic_idle_after_sec(db, &agent)?.is_some() {
+            db.execute("UPDATE agents SET status = 'idle', updated_at = datetime('now') WHERE name = ? AND status = 'busy'", [name])?;
+        }
+    }
+    Ok(())
+}
+
+fn silence_policy(db: &db::Db, agent: &Agent) -> anyhow::Result<(u64, bool)> {
+    if let Some(threshold) = generic_idle_after_sec(db, agent)? {
+        return Ok((threshold, true));
+    }
+    let threshold = db::get_meta(db, "worker_silent_sec")?
+        .map(|s| s.parse::<u64>())
+        .transpose()?
+        .unwrap_or(db::DEFAULT_WORKER_SILENT_SEC as u64);
+    Ok((threshold, false))
+}
+
+fn idle_turn_end(db: &db::Db, agent: &str) -> anyhow::Result<()> {
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    super::turns::turn_end(&tx, agent, None)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// A working built-in worker redraws its pane all the time (spinner, elapsed time). A worker
 /// the bus still sees as busy whose pane has stopped changing has lost its turn without the
 /// turn-end hook: interrupted, an API error, a usage limit, a prompt waiting for input. Busy
 /// never expires by itself, so tell the lead once and mark the worker idle; the caller then
 /// calls `deliver`, which types the notices that were held for the end of that turn.
+/// Generic idle mode instead uses its configured threshold and the shared turn-end reminders.
 pub fn report_worker_silent(task: &db::Task) -> anyhow::Result<bool> {
     let c = ctx()?;
     let db = c.db();
-    let threshold = db::get_meta(&db, "worker_silent_sec")?
-        .map(|s| s.parse::<u64>())
-        .transpose()?
-        .unwrap_or(db::DEFAULT_WORKER_SILENT_SEC as u64);
     let mut watch = PANE_WATCH
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let busy = db::get_agent(&db, &task.worker)?
-        .filter(|agent| threshold != 0 && agent.status == AgentStatus::Busy);
-    let captured = busy.as_ref().and_then(|agent| {
-        let pane = agent.pane_id.as_deref()?;
-        Some((agent, c.tmux.capture(pane, 40).ok()?))
-    });
-    let Some((agent, captured)) = captured else {
+    let Some(agent) = db::get_agent(&db, &task.worker)? else {
         watch.remove(&task.worker);
+        return Ok(false);
+    };
+    report_agent_silent(&db, &c.tmux, &mut watch, Instant::now(), &agent, Some(task))
+}
+
+/// Idle-mode workers also need turn-end detection after reporting or losing their task.
+pub fn report_idle_generic_workers(tasks: &[db::Task]) -> anyhow::Result<Vec<String>> {
+    let c = ctx()?;
+    let db = c.db();
+    let mut watch = PANE_WATCH
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    sweep_idle_generic_workers(&db, &c.tmux, &mut watch, Instant::now(), tasks)
+}
+
+fn sweep_idle_generic_workers(
+    db: &db::Db,
+    tmux: &Tmux,
+    watch: &mut HashMap<String, PaneWatch>,
+    now: Instant,
+    tasks: &[db::Task],
+) -> anyhow::Result<Vec<String>> {
+    let mut idle = Vec::new();
+    for agent in db::list_agents(db)? {
+        if agent.role == "worker"
+            && agent.status == AgentStatus::Busy
+            && !tasks.iter().any(|task| {
+                task.worker == agent.name && WORKING_TASK_STATUSES.contains(&task.status)
+            })
+            && report_agent_silent(db, tmux, watch, now, &agent, None)?
+        {
+            idle.push(agent.name);
+        }
+    }
+    Ok(idle)
+}
+
+fn report_agent_silent(
+    db: &db::Db,
+    tmux: &Tmux,
+    watch: &mut HashMap<String, PaneWatch>,
+    now: Instant,
+    agent: &Agent,
+    task: Option<&db::Task>,
+) -> anyhow::Result<bool> {
+    let (threshold, generic_idle) = silence_policy(db, agent)?;
+    if threshold == 0 || agent.status != AgentStatus::Busy || (!generic_idle && task.is_none()) {
+        watch.remove(&agent.name);
+        return Ok(false);
+    }
+    let captured = agent
+        .pane_id
+        .as_deref()
+        .and_then(|pane| tmux.capture(pane, 40).ok());
+    let Some(captured) = captured else {
+        watch.remove(&agent.name);
         return Ok(false);
     };
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     captured.hash(&mut hasher);
     let silent = observe(
-        &mut watch,
+        watch,
         &agent.name,
         hasher.finish(),
-        Instant::now(),
+        now,
         Duration::from_secs(threshold),
     );
-    drop(watch);
     let Some(silent) = silent else {
+        return Ok(false);
+    };
+    if generic_idle {
+        idle_turn_end(db, &agent.name)?;
+        return Ok(true);
+    }
+    let Some(task) = task else {
         return Ok(false);
     };
     let silent = match silent.as_secs() {
         seconds if seconds < 120 => format!("{seconds} s"),
         seconds => format!("{} min", seconds / 60),
     };
-    let waiting = match db::undelivered(&db, &agent.name)?.len() {
+    let waiting = match db::undelivered(db, &agent.name)?.len() {
         0 => String::new(),
         n => format!(" and types the {n} notice(s) that were waiting for the end of its turn"),
     };
-    db::post_message(&db, &NewMessage {
+    db::post_message(db, &NewMessage {
         from: &agent.name, to: LEAD, kind: "worker_silent", task_id: Some(task.id),
         body: &format!("{} has been busy on task #{} for {silent} without any change in its pane. Its turn probably ended without telling the bus (interrupted, an API error, a usage limit, or a prompt waiting for input). Last lines of its pane:\n{}\nThe bus now treats it as idle{waiting}. If it does not continue, send_message to nudge it, or restart_worker to relaunch it on the same task.", agent.name, task.id, pane_tail(&captured)),
     })?;
-    db::set_agent_status(&db, &agent.name, AgentStatus::Idle)?;
+    db::set_agent_status(db, &agent.name, AgentStatus::Idle)?;
     Ok(true)
 }
 
@@ -657,6 +754,198 @@ pub fn stop_worker(name: &str, remove_wt: bool) -> anyhow::Result<String> {
 mod tests {
     use super::*;
     use crate::core::db::AgentStatus;
+
+    #[test]
+    fn idle_generic_sweep_handles_no_task_and_finished_tasks_without_reminders() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_db(dir.path()).unwrap();
+        let fake = dir.path().join("tmux");
+        fs::write(&fake, "#!/bin/sh\nprintf 'unchanged pane\\n'\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let tmux = Tmux::new(None, fake.to_string_lossy().into_owned());
+        db::set_meta(&db, "generic_agents", r#"{
+            "opencode":{"command":["fake","{prompt}"],"env":{},"mcp_config":null,"turn_end":"idle","idle_after_sec":2},
+            "hooked":{"command":["fake","{prompt}"],"env":{},"mcp_config":null,"turn_end":"hook","idle_after_sec":30}
+        }"#).unwrap();
+        for (name, kind, status) in [
+            ("opencode-1", "opencode", "busy"),
+            ("opencode-2", "opencode", "busy"),
+            ("opencode-3", "opencode", "busy"),
+            ("opencode-4", "opencode", "busy"),
+            ("opencode-5", "opencode", "idle"),
+            ("opencode-6", "opencode", "stopped"),
+            ("old-1", "old", "busy"),
+            ("hooked-1", "hooked", "busy"),
+            ("codex-1", "codex", "busy"),
+        ] {
+            db.execute(
+                "INSERT INTO agents(name,role,kind,status,pane_id) VALUES(?,'worker',?,?,'%1')",
+                params![name, kind, status],
+            )
+            .unwrap();
+        }
+        for (worker, status) in [
+            ("opencode-2", TaskStatus::Done),
+            ("opencode-3", TaskStatus::Cancelled),
+            ("opencode-4", TaskStatus::InProgress),
+        ] {
+            let task = db::create_task(
+                &db,
+                &db::NewTask {
+                    title: "Task",
+                    brief: "Work",
+                    acceptance: None,
+                    worker,
+                    base: "base",
+                },
+            )
+            .unwrap();
+            db::set_current_task(&db, worker, Some(task)).unwrap();
+            db::update_task(
+                &db,
+                task,
+                &TaskUpdate {
+                    status: Some(status),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        db::post_message(
+            &db,
+            &NewMessage {
+                from: LEAD,
+                to: "opencode-2",
+                kind: "message",
+                task_id: None,
+                body: "Follow up after reporting",
+            },
+        )
+        .unwrap();
+        let tasks = db::list_tasks(&db, &db::TaskQuery::default()).unwrap();
+        let now = Instant::now();
+        let mut watch = HashMap::new();
+        assert!(
+            sweep_idle_generic_workers(&db, &tmux, &mut watch, now, &tasks)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(watch.len(), 4); // Three idle-mode workers and one removed definition.
+        let mut idle = sweep_idle_generic_workers(
+            &db,
+            &tmux,
+            &mut watch,
+            now + Duration::from_secs(2),
+            &tasks,
+        )
+        .unwrap();
+        idle.sort();
+        assert_eq!(idle, ["opencode-1", "opencode-2", "opencode-3"]);
+        for name in idle {
+            assert_eq!(
+                db::get_agent(&db, &name).unwrap().unwrap().status,
+                AgentStatus::Idle
+            );
+            let notices = db::undelivered(&db, &name).unwrap();
+            assert_eq!(notices.len(), usize::from(name == "opencode-2"));
+            assert!(notices.iter().all(|message| message.kind == "message"));
+        }
+        assert!(db::undelivered(&db, LEAD).unwrap().is_empty());
+        for task in &tasks {
+            assert_eq!(db::get_task(&db, task.id).unwrap().unwrap().stall_nudges, 0);
+        }
+        assert_eq!(
+            sweep_idle_generic_workers(
+                &db,
+                &tmux,
+                &mut watch,
+                now + Duration::from_secs(30),
+                &tasks
+            )
+            .unwrap(),
+            ["old-1"]
+        );
+        for name in ["opencode-4", "hooked-1", "codex-1"] {
+            assert_eq!(
+                db::get_agent(&db, name).unwrap().unwrap().status,
+                AgentStatus::Busy
+            );
+        }
+    }
+
+    #[test]
+    fn generic_silence_uses_idle_threshold_and_shared_turn_end_without_lead_noise() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_db(dir.path()).unwrap();
+        db.execute("INSERT INTO agents(name,role,kind,status,last_output) VALUES('opencode-1','worker','opencode','busy','preserved')", []).unwrap();
+        let task = db::create_task(
+            &db,
+            &db::NewTask {
+                title: "Work",
+                brief: "Work",
+                acceptance: None,
+                worker: "opencode-1",
+                base: "base",
+            },
+        )
+        .unwrap();
+        db::set_current_task(&db, "opencode-1", Some(task)).unwrap();
+        db::set_meta(&db, "worker_silent_sec", "0").unwrap();
+        db::set_meta(&db, "generic_agents", r#"{"opencode":{"command":["fake","{prompt}"],"env":{},"mcp_config":null,"turn_end":"idle","idle_after_sec":2}}"#).unwrap();
+        let mut watch = HashMap::new();
+        let start = Instant::now();
+        let agent = db::get_agent(&db, "opencode-1").unwrap().unwrap();
+        let (threshold, idle) = silence_policy(&db, &agent).unwrap();
+        assert_eq!((threshold, idle), (2, true));
+        assert!(observe(
+            &mut watch,
+            &agent.name,
+            1,
+            start,
+            Duration::from_secs(threshold)
+        )
+        .is_none());
+        assert!(observe(
+            &mut watch,
+            &agent.name,
+            1,
+            start + Duration::from_secs(1),
+            Duration::from_secs(threshold)
+        )
+        .is_none());
+        assert!(observe(
+            &mut watch,
+            &agent.name,
+            1,
+            start + Duration::from_secs(2),
+            Duration::from_secs(threshold)
+        )
+        .is_some());
+        for expected in 1..=3 {
+            idle_turn_end(&db, &agent.name).unwrap();
+            let worker = db::get_agent(&db, &agent.name).unwrap().unwrap();
+            assert_eq!(worker.status, AgentStatus::Idle);
+            assert_eq!(worker.last_output.as_deref(), Some("preserved"));
+            assert_eq!(
+                db::get_task(&db, task).unwrap().unwrap().stall_nudges,
+                expected
+            );
+            let messages = db::read_inbox(&db, &agent.name).unwrap();
+            assert_eq!(messages.len(), usize::from(expected <= 2));
+            assert!(messages.iter().all(|m| m.kind == "reminder"));
+            db::set_agent_status(&db, &agent.name, AgentStatus::Busy).unwrap();
+        }
+        let lead = db::read_inbox(&db, LEAD).unwrap();
+        assert_eq!(lead.len(), 1);
+        assert_eq!(lead[0].kind, "worker_stalled");
+        db::set_meta(&db, "generic_agents", "{}").unwrap();
+        assert_eq!(silence_policy(&db, &agent).unwrap(), (30, true));
+        db::set_meta(&db, "generic_agents", r#"{"opencode":{"command":["fake","{prompt}"],"env":{},"mcp_config":null,"turn_end":"hook","idle_after_sec":30}}"#).unwrap();
+        assert_eq!(silence_policy(&db, &agent).unwrap(), (0, false));
+        db::set_meta(&db, "worker_silent_sec", "90").unwrap();
+        assert_eq!(silence_policy(&db, &agent).unwrap(), (90, false));
+    }
 
     #[test]
     fn an_unchanged_pane_is_reported_once_per_silence() {
